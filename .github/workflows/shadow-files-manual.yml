@@ -8,6 +8,9 @@ on:
         required: true
         type: string
 
+  repository_dispatch:
+    types: [shadow_command]
+
 jobs:
   run-shadow-files:
     runs-on: ubuntu-latest
@@ -35,8 +38,11 @@ jobs:
       - name: Run Shadow Files
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          RESEARCH_INSTRUCTION: ${{ inputs.research_instruction || github.event.client_payload.research_instruction }}
+          ACTOR_ID: ${{ github.event.client_payload.actor_id || 'github-manual-runner' }}
+          ACTOR_ROLE: ${{ github.event.client_payload.role || 'operator' }}
         run: |
           python -m app.main \
-            --actor-id github-manual-runner \
-            --role operator \
-            "research ${{ inputs.research_instruction }}"
+            --actor-id "$ACTOR_ID" \
+            --role "$ACTOR_ROLE" \
+            "research $RESEARCH_INSTRUCTION"
