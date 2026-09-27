@@ -38,11 +38,37 @@ jobs:
       - name: Run Shadow Files
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+
           RESEARCH_INSTRUCTION: ${{ inputs.research_instruction || github.event.client_payload.research_instruction }}
+
           ACTOR_ID: ${{ github.event.client_payload.actor_id || 'github-manual-runner' }}
+
           ACTOR_ROLE: ${{ github.event.client_payload.role || 'operator' }}
+
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+
+          CALLBACK_URL: ${{ github.event.client_payload.callback_url }}
+
+          CALLBACK_SECRET: ${{ secrets.SHADOW_CALLBACK_SECRET }}
+
         run: |
+          ARGS=(
+            --actor-id "$ACTOR_ID"
+            --role "$ACTOR_ROLE"
+          )
+
+          if [ -n "$JOB_ID" ]; then
+            ARGS+=(--job-id "$JOB_ID")
+          fi
+
+          if [ -n "$CALLBACK_URL" ]; then
+            ARGS+=(--callback-url "$CALLBACK_URL")
+          fi
+
+          if [ -n "$CALLBACK_SECRET" ]; then
+            ARGS+=(--callback-secret "$CALLBACK_SECRET")
+          fi
+
           python -m app.main \
-            --actor-id "$ACTOR_ID" \
-            --role "$ACTOR_ROLE" \
+            "${ARGS[@]}" \
             "research $RESEARCH_INSTRUCTION"
