@@ -5,9 +5,73 @@ import worker from '../src/index.js';
 
 /* ---------------------------------------------------------- test doubles */
 
+class MemoryMultipartUpload {
+  constructor(bucket, key, options) {
+    this.bucket = bucket;
+    this.key = key;
+    this.options = options || {};
+    this.uploadId = `mpu-${Math.random().toString(36).slice(2)}`;
+    this.parts = new Map();
+    this.aborted = false;
+    bucket._multipart.set(this.uploadId, this);
+  }
+  async uploadPart(partNumber, value) {
+    if (this.aborted) throw new Error('aborted');
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    const etag = `etag-${partNumber}-${bytes.byteLength}`;
+    this.parts.set(partNumber, { partNumber, etag, bytes });
+    return { partNumber, etag };
+  }
+  async complete(parts) {
+    if (this.aborted) throw new Error('aborted');
+    const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+    const chunks = [];
+    let total = 0;
+    for (const p of sorted) {
+      const rec = this.parts.get(p.partNumber);
+      if (!rec || rec.etag !== p.etag) throw new Error('etag mismatch');
+      chunks.push(rec.bytes);
+      total += rec.bytes.byteLength;
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    await this.bucket.put(this.key, out, this.options);
+    this.bucket._multipart.delete(this.uploadId);
+    return { key: this.key, size: total };
+  }
+  async abort() {
+    this.aborted = true;
+    this.bucket._multipart.delete(this.uploadId);
+  }
+}
+
 class MemoryBucket {
   constructor() {
     this.objects = new Map();
+    this._multipart = new Map();
+  }
+
+  async createMultipartUpload(key, options = {}) {
+    return new MemoryMultipartUpload(this, key, options);
+  }
+
+  resumeMultipartUpload(key, uploadId) {
+    const upload = this._multipart.get(uploadId);
+    if (!upload || upload.key !== key) {
+      // Return a stub that throws on operations.
+      return {
+        uploadId,
+        key,
+        async uploadPart() { throw new Error('unknown upload'); },
+        async complete() { throw new Error('unknown upload'); },
+        async abort() {},
+      };
+    }
+    return upload;
   }
 
   async put(key, value, options = {}) {
@@ -551,4 +615,233 @@ test('missing bucket binding is reported without crashing', async () => {
   );
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error, 'bucket_not_bound');
+});
+
+test('multipart upload initiates, uploads parts, completes and stores object', async () => {
+  const env = makeEnv();
+  await setupPackage(env);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const sig = async (method, path, bodyBytes) => {
+    const digest = await sha256(bodyBytes);
+    return hmac(SECRET, [method, path, ts, digest].join('\n'));
+  };
+  // init
+  const initBody = { channel: 'shadow-files', filename: 'video.mp4', content_type: 'video/mp4', part_size: 5 * 1024 * 1024 };
+  const initBytes = encoder.encode(JSON.stringify(initBody));
+  const initReq = new Request('https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/init?channel=shadow-files', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shadow-timestamp': ts, 'x-shadow-signature': await sig('POST', '/v1/packages/pkg-0001-aaaa/uploads/video/init', initBytes) },
+    body: initBytes,
+  });
+  const initRes = await worker.fetch(initReq, env);
+  assert.equal(initRes.status, 201);
+  const initJson = await initRes.json();
+  const uploadId = initJson.upload_id;
+  assert.ok(uploadId);
+
+  // part 1
+  const part1 = new Uint8Array(5 * 1024 * 1024).fill(1);
+  const d1 = await sha256(part1);
+  const p1Req = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/1?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': d1, 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/1', ts, d1].join('\n')) },
+    body: part1,
+  });
+  const p1Res = await worker.fetch(p1Req, env);
+  assert.equal(p1Res.status, 200);
+  const p1Json = await p1Res.json();
+  const etag1 = p1Json.etag;
+
+  // part 2 (smaller, last)
+  const part2 = new Uint8Array(1024).fill(2);
+  const d2 = await sha256(part2);
+  const p2Req = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/2?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': d2, 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/2', ts, d2].join('\n')) },
+    body: part2,
+  });
+  const p2Res = await worker.fetch(p2Req, env);
+  assert.equal(p2Res.status, 200);
+  const p2Json = await p2Res.json();
+  const etag2 = p2Json.etag;
+
+  // complete
+  const completeBody = { channel: 'shadow-files', upload_id: uploadId, parts: [{ partNumber: 1, etag: etag1 }, { partNumber: 2, etag: etag2 }], final_sha256: 'final' };
+  const completeBytes = encoder.encode(JSON.stringify(completeBody));
+  const completeReq = new Request('https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/complete?channel=shadow-files', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shadow-timestamp': ts, 'x-shadow-signature': await sig('POST', '/v1/packages/pkg-0001-aaaa/uploads/video/complete', completeBytes) },
+    body: completeBytes,
+  });
+  const completeRes = await worker.fetch(completeReq, env);
+  assert.equal(completeRes.status, 200);
+  const completeJson = await completeRes.json();
+  assert.equal(completeJson.status, 'complete');
+  assert.equal(completeJson.bytes, part1.byteLength + part2.byteLength);
+
+  // verify stored object
+  const obj = await env.PUBLISHING_BUCKET.get('packages/shadow-files/pkg-0001-aaaa/video/video.mp4');
+  assert.ok(obj);
+  assert.equal(obj.size, part1.byteLength + part2.byteLength);
+});
+
+test('telegram webhook rejects invalid secret tokens', async () => {
+  const env = makeEnv({ TELEGRAM_WEBHOOK_SECRET: 'webhook-secret' });
+  await setupPackage(env);
+  const body = JSON.stringify({
+    callback_query: {
+      id: 'cb-1',
+      data: 'confirm:shadow-files:pkg-0001-aaaa',
+      message: { chat: { id: 424242 }, message_id: 9999 },
+    },
+  });
+  const bytes = encoder.encode(body);
+  const wrong = await worker.fetch(
+    new Request('https://worker.test/v1/telegram/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'wrong' },
+      body: bytes,
+    }),
+    env,
+  );
+  assert.equal(wrong.status, 401);
+  assert.equal((await wrong.json()).error, 'invalid_webhook_secret');
+
+  const missing = await worker.fetch(
+    new Request('https://worker.test/v1/telegram/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bytes,
+    }),
+    env,
+  );
+  assert.equal(missing.status, 401);
+});
+
+test('cleanup requires owner confirmation and is idempotent', async () => {
+  const env = makeEnv();
+  await setupPackage(env);
+  await upload(env, 'video', new Uint8Array(32).fill(1));
+  // unconfirmed -> 409
+  const unconfirmed = await worker.fetch(
+    await signedRequest('POST', '/v1/packages/pkg-0001-aaaa/cleanup?channel=shadow-files&package_id=pkg-0001-aaaa', { body: {} }),
+    env,
+  );
+  assert.equal(unconfirmed.status, 409);
+  assert.equal((await unconfirmed.json()).error, 'publication_not_confirmed');
+
+  // confirm via direct metadata manipulation is not allowed through this endpoint;
+  // instead verify completed cleanup is idempotent after confirmation through webhook.
+  const env2 = makeEnv({ TELEGRAM_WEBHOOK_SECRET: 'whsec' });
+  await setupPackage(env2);
+  await upload(env2, 'video', new Uint8Array(32).fill(1));
+  // deliver to get message ids
+  const tg = installTelegram();
+  let msgId;
+  try {
+    const r = await worker.fetch(
+      await signedRequest('POST', '/v1/packages/pkg-0001-aaaa/deliver?channel=shadow-files', { body: {} }),
+      env2,
+    );
+    msgId = (await r.json()).parts.video.message_id;
+  } finally {
+    tg.restore();
+  }
+  // confirm via webhook
+  const cbBody = JSON.stringify({
+    callback_query: {
+      id: 'cb-confirm-1',
+      data: 'confirm:shadow-files:pkg-0001-aaaa',
+      message: { chat: { id: 424242 }, message_id: msgId },
+    },
+  });
+  const cbBytes = encoder.encode(cbBody);
+  const cbRes = await worker.fetch(
+    new Request('https://worker.test/v1/telegram/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'whsec' },
+      body: cbBytes,
+    }),
+    env2,
+  );
+  assert.equal(cbRes.status, 200);
+  assert.equal((await cbRes.json()).accepted, true);
+
+  // cleanup now succeeds
+  const cleanup = await worker.fetch(
+    await signedRequest('POST', '/v1/packages/pkg-0001-aaaa/cleanup?channel=shadow-files&package_id=pkg-0001-aaaa', { body: {} }),
+    env2,
+  );
+  assert.equal(cleanup.status, 200);
+  assert.equal((await cleanup.json()).cleanup_status, 'complete');
+
+  // idempotent retry
+  const retry = await worker.fetch(
+    await signedRequest('POST', '/v1/packages/pkg-0001-aaaa/cleanup?channel=shadow-files&package_id=pkg-0001-aaaa', { body: {} }),
+    env2,
+  );
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json()).duplicate, true);
+});
+
+test('multipart part checksum is enforced and duplicate parts are idempotent', async () => {
+  const env = makeEnv();
+  await setupPackage(env);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const initBody = { channel: 'shadow-files', filename: 'video.mp4', content_type: 'video/mp4', part_size: 5 * 1024 * 1024 };
+  const initBytes = encoder.encode(JSON.stringify(initBody));
+  const initReq = new Request('https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/init?channel=shadow-files', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['POST', '/v1/packages/pkg-0001-aaaa/uploads/video/init', ts, await sha256(initBytes)].join('\n')) },
+    body: initBytes,
+  });
+  const initRes = await worker.fetch(initReq, env);
+  const uploadId = (await initRes.json()).upload_id;
+
+  const part1 = new Uint8Array(1024).fill(7);
+  const d1 = await sha256(part1);
+  const p1Req = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/1?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': d1, 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/1', ts, d1].join('\n')) },
+    body: part1,
+  });
+  assert.equal((await worker.fetch(p1Req, env)).status, 200);
+
+  // duplicate part with same checksum is idempotent
+  const p1Dup = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/1?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': d1, 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/1', ts, d1].join('\n')) },
+    body: part1,
+  });
+  const dupRes = await worker.fetch(p1Dup, env);
+  assert.equal(dupRes.status, 200);
+  assert.equal((await dupRes.json()).duplicate, true);
+
+  // wrong checksum rejected
+  const bad = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/2?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': 'a'.repeat(64), 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/2', ts, await sha256(part1)].join('\n')) },
+    body: part1,
+  });
+  // fix signature to match actual body
+  const bad2 = new Request(`https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/parts/2?channel=shadow-files&upload_id=${uploadId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/octet-stream', 'x-shadow-sha256': 'a'.repeat(64), 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['PUT', '/v1/packages/pkg-0001-aaaa/uploads/video/parts/2', ts, await sha256(part1)].join('\n')) },
+    body: part1,
+  });
+  const badRes = await worker.fetch(bad2, env);
+  assert.equal(badRes.status, 422);
+  assert.equal((await badRes.json()).error, 'checksum_mismatch');
+
+  // abort
+  const abortBody = JSON.stringify({ channel: 'shadow-files', upload_id: uploadId });
+  const abortBytes = encoder.encode(abortBody);
+  const abortReq = new Request('https://worker.test/v1/packages/pkg-0001-aaaa/uploads/video/abort?channel=shadow-files', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shadow-timestamp': ts, 'x-shadow-signature': await hmac(SECRET, ['POST', '/v1/packages/pkg-0001-aaaa/uploads/video/abort', ts, await sha256(abortBytes)].join('\n')) },
+    body: abortBytes,
+  });
+  const abortRes = await worker.fetch(abortReq, env);
+  assert.equal(abortRes.status, 200);
+  assert.equal((await abortRes.json()).aborted, true);
 });

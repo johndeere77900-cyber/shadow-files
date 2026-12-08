@@ -151,6 +151,16 @@ class CloudflarePublishingClient:
             )
         return body
 
+    _MULTIPART_THRESHOLD = 50 * 1024 * 1024
+    _PART_SIZE = 32 * 1024 * 1024
+
+    def _sha256_file(self, file_path: Path) -> str:
+        digest = hashlib.sha256()
+        with file_path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def upload_file(
         self,
         *,
@@ -163,6 +173,36 @@ class CloudflarePublishingClient:
         file_path = Path(path)
         if not file_path.is_file():
             raise CloudflareError(f"{kind} file is missing ({file_path}).")
+        total = file_path.stat().st_size
+        if total == 0:
+            raise CloudflareError(f"{kind} file is empty ({file_path}).")
+        ct = content_type or _content_type(file_path, "application/octet-stream")
+        if total <= self._MULTIPART_THRESHOLD:
+            return self._upload_simple(
+                channel_slug=channel_slug,
+                package_id=package_id,
+                kind=kind,
+                file_path=file_path,
+                content_type=ct,
+            )
+        return self._upload_multipart(
+            channel_slug=channel_slug,
+            package_id=package_id,
+            kind=kind,
+            file_path=file_path,
+            content_type=ct,
+            total=total,
+        )
+
+    def _upload_simple(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        file_path: Path,
+        content_type: str,
+    ) -> dict[str, Any]:
         data = file_path.read_bytes()
         digest = _sha256_hex(data)
         query = urllib.parse.urlencode(
@@ -172,13 +212,110 @@ class CloudflarePublishingClient:
             "PUT",
             f"/v1/packages/{package_id}/files/{kind}?{query}",
             body=data,
-            content_type=content_type
-            or _content_type(file_path, "application/octet-stream"),
+            content_type=content_type,
             extra_headers={"x-shadow-sha256": digest},
         )
         if status != 200:
             raise CloudflareError(
                 f"Cloudflare refused the {kind} upload (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def _upload_multipart(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        file_path: Path,
+        content_type: str,
+        total: int,
+    ) -> dict[str, Any]:
+        digest = self._sha256_file(file_path)
+        init_payload = {
+            "channel": channel_slug,
+            "filename": file_path.name,
+            "content_type": content_type,
+            "total_bytes": total,
+            "sha256": digest,
+            "part_size": self._PART_SIZE,
+        }
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/uploads/{kind}/init?channel={urllib.parse.quote(channel_slug)}",
+            json_body=init_payload,
+        )
+        if status not in (200, 201):
+            raise CloudflareError(
+                f"Cloudflare refused multipart init (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        upload_id = body["upload_id"]
+        part_size = int(body.get("part_size") or self._PART_SIZE)
+        done = {int(p.get("partNumber")): p for p in (body.get("parts") or [])}
+
+        parts_meta: list[dict[str, Any]] = []
+        part_number = 1
+        offset = 0
+        with file_path.open("rb") as handle:
+            while offset < total:
+                if part_number in done:
+                    rec = done[part_number]
+                    parts_meta.append(
+                        {"partNumber": part_number, "etag": rec["etag"]}
+                    )
+                    chunk_len = min(part_size, total - offset)
+                    handle.seek(offset + chunk_len)
+                    offset += chunk_len
+                    part_number += 1
+                    continue
+                chunk_len = min(part_size, total - offset)
+                handle.seek(offset)
+                chunk = handle.read(chunk_len)
+                if not chunk:
+                    break
+                chunk_digest = _sha256_hex(chunk)
+                etag = None
+                for _attempt in range(3):
+                    try:
+                        st, resp = self._request(
+                            "PUT",
+                            f"/v1/packages/{package_id}/uploads/{kind}/parts/{part_number}"
+                            f"?channel={urllib.parse.quote(channel_slug)}&upload_id={urllib.parse.quote(upload_id)}",
+                            body=chunk,
+                            content_type="application/octet-stream",
+                            extra_headers={"x-shadow-sha256": chunk_digest},
+                        )
+                        if st != 200:
+                            raise CloudflareError(
+                                f"Cloudflare refused part {part_number} "
+                                f"(HTTP {st}: {resp.get('error', 'unknown error')})."
+                            )
+                        etag = resp["etag"]
+                        break
+                    except CloudflareError:
+                        if _attempt == 2:
+                            raise
+                        time.sleep(1)
+                parts_meta.append({"partNumber": part_number, "etag": etag})
+                offset += len(chunk)
+                part_number += 1
+
+        complete_payload = {
+            "channel": channel_slug,
+            "upload_id": upload_id,
+            "parts": parts_meta,
+            "final_sha256": digest,
+        }
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/uploads/{kind}/complete?channel={urllib.parse.quote(channel_slug)}",
+            json_body=complete_payload,
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused multipart complete (HTTP {status}: "
                 f"{body.get('error', 'unknown error')})."
             )
         return body

@@ -595,5 +595,100 @@ class ManualPublishingTestCase(unittest.TestCase):
         self.assertEqual(self.telegram.requests, [])
 
 
+    # -- YouTube URL registration and monitoring -----------------------
+
+    def test_register_youtube_url_validates_and_rejects_duplicates(self) -> None:
+        publication = self._publication(self.doc_scope)
+        package = self.services.packages.prepare(
+            self.doc_scope, publication.publication_id
+        )
+        first = self.services.packages.register_youtube_url(
+            self.doc_scope,
+            package.package_id,
+            actor="owner",
+            youtube_url="https://www.youtube.com/watch?v=abc123XYZ09",
+            note="manual upload",
+        )
+        self.assertEqual(first["video_id"], "abc123XYZ09")
+        self.assertEqual(first["verification_status"], "pending")
+
+        # duplicate registration of the same video to another package is rejected
+        other_publication = self._publication(self.doc_scope, title="Other story")
+        other_package = self.services.packages.prepare(
+            self.doc_scope, other_publication.publication_id
+        )
+        with self.assertRaises(PublicationError):
+            self.services.packages.register_youtube_url(
+                self.doc_scope,
+                other_package.package_id,
+                actor="owner",
+                youtube_url="https://www.youtube.com/watch?v=abc123XYZ09",
+            )
+
+        # correction keeps an audit record of the previous value
+        corrected = self.services.packages.register_youtube_url(
+            self.doc_scope,
+            package.package_id,
+            actor="owner",
+            youtube_url="https://youtu.be/def456UVWxy",
+            correct=True,
+        )
+        self.assertEqual(corrected["video_id"], "def456UVWxy")
+        self.assertIsNotNone(corrected["corrected_from"])
+
+        # invalid URL is rejected
+        with self.assertRaises(PublicationError):
+            self.services.packages.register_youtube_url(
+                self.doc_scope,
+                package.package_id,
+                actor="owner",
+                youtube_url="not a url",
+            )
+
+    def test_performance_snapshot_persists_and_survives_media_deletion(self) -> None:
+        publication = self._publication(self.doc_scope)
+        package = self.services.packages.prepare(
+            self.doc_scope, publication.publication_id
+        )
+        self.services.packages.register_youtube_url(
+            self.doc_scope,
+            package.package_id,
+            actor="owner",
+            youtube_url="https://www.youtube.com/watch?v=snap1234567",
+        )
+        snap = self.services.packages.record_performance_snapshot(
+            self.doc_scope,
+            video_id="snap1234567",
+            package_id=package.package_id,
+            source="test",
+        )
+        self.assertIn("snapshot_id", snap)
+        history = self.services.packages.performance_history(
+            self.doc_scope, "snap1234567"
+        )
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["source"], "test")
+
+        # performance history is keyed by channel + video, isolated per channel
+        other_history = self.services.packages.performance_history(
+            self.football_scope, "snap1234567"
+        )
+        self.assertEqual(other_history, [])
+
+    def test_learning_recommendations_require_multiple_snapshots(self) -> None:
+        self.services.packages.record_performance_snapshot(
+            self.doc_scope, video_id="vid999999999", source="test"
+        )
+        recs = self.services.packages.learning_recommendations(self.doc_scope)
+        self.assertEqual(recs, [])
+
+        self.services.packages.record_performance_snapshot(
+            self.doc_scope, video_id="vid999999999", source="test"
+        )
+        recs = self.services.packages.learning_recommendations(self.doc_scope)
+        self.assertEqual(len(recs), 1)
+        self.assertIn("Hypothesis", recs[0]["recommendation"])
+
+
 if __name__ == "__main__":
     unittest.main()

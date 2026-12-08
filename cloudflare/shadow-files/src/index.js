@@ -301,6 +301,7 @@ async function createPackage(request, env, bodyBytes) {
       delivered_at: null,
       error: null,
     },
+    uploads: existing?.uploads ?? {},
     created_at: existing?.created_at ?? now,
     updated_at: now,
   };
@@ -1163,6 +1164,267 @@ async function cleanupPackageInternal(env, channel, packageId, existingMetadata)
   await writeMetadata(env, channel, packageId, metadata);
 }
 
+/* ---------------------------------------------------------- multipart uploads */
+
+const MULTIPART_MIN_PART = 5 * 1024 * 1024;
+const MULTIPART_DEFAULT_PART = 32 * 1024 * 1024;
+
+function uploadState(metadata) {
+  metadata.uploads ??= {};
+  return metadata.uploads;
+}
+
+async function initMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  if (!KINDS[kind]) throw new HttpError(400, 'invalid_file_kind');
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+
+  let body = {};
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+
+  const uploads = uploadState(metadata);
+  const existing = uploads[kind];
+  if (existing && existing.status !== 'complete' && existing.uploadId) {
+    // Idempotent re-init: resume the in-flight upload.
+    return json({
+      ok: true,
+      duplicate: true,
+      upload_id: existing.uploadId,
+      key: existing.key,
+      part_size: existing.partSize,
+      parts: Object.values(existing.parts || {}),
+      channel,
+      package_id: packageId,
+      kind,
+    });
+  }
+
+  const partSize = Math.max(
+    MULTIPART_MIN_PART,
+    intEnv(body.part_size, MULTIPART_DEFAULT_PART),
+  );
+  const filename = safeFilename(
+    body.filename || (kind === 'video' ? 'video.mp4' : 'thumbnail.png'),
+    kind === 'video' ? 'video.mp4' : 'thumbnail.png',
+  );
+  if (kind === 'video' && !filename.toLowerCase().endsWith('.mp4')) {
+    throw new HttpError(400, 'invalid_video_filename');
+  }
+  if (kind === 'thumbnail' && !/\.(png|jpe?g|webp)$/i.test(filename)) {
+    throw new HttpError(400, 'invalid_thumbnail_filename');
+  }
+  const key = fileKey(channel, packageId, kind, filename);
+  const contentType = (body.content_type || '').trim() || KINDS[kind].contentTypes[0];
+
+  const r2Upload = await env.PUBLISHING_BUCKET.createMultipartUpload(key, {
+    httpMetadata: { contentType },
+    customMetadata: { channel, package_id: packageId, kind, original_filename: filename },
+  });
+
+  uploads[kind] = {
+    uploadId: r2Upload.uploadId,
+    key,
+    filename,
+    contentType,
+    partSize,
+    parts: {},
+    status: 'in_progress',
+    created_at: new Date().toISOString(),
+    total_bytes: body.total_bytes ?? null,
+    final_sha256: body.sha256 ?? null,
+  };
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    created: true,
+    upload_id: r2Upload.uploadId,
+    key,
+    part_size: partSize,
+    parts: [],
+    channel,
+    package_id: packageId,
+    kind,
+  }, 201);
+}
+
+async function uploadMultipartPart(request, env, bodyBytes, channel, packageId, kind, partNumber) {
+  if (!KINDS[kind]) throw new HttpError(400, 'invalid_file_kind');
+  const url = new URL(request.url);
+  const uploadId = url.searchParams.get('upload_id');
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+  if (!Number.isInteger(partNumber) || partNumber < 1) throw new HttpError(400, 'invalid_part_number');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  if (state.status === 'complete') throw new HttpError(409, 'upload_already_complete');
+
+  const maxBytes = intEnv(env.MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  if (bodyBytes.byteLength === 0) throw new HttpError(400, 'empty_part');
+  if (bodyBytes.byteLength > maxBytes) throw new HttpError(413, 'part_too_large', { max_bytes: maxBytes });
+
+  const declared = (request.headers.get('x-shadow-sha256') || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(declared)) throw new HttpError(400, 'missing_checksum');
+  const actual = await sha256Hex(bodyBytes);
+  if (!timingSafeEqual(actual, declared)) throw new HttpError(422, 'checksum_mismatch');
+
+  // Idempotent part re-upload: if already recorded with same checksum, skip.
+  const existingPart = state.parts?.[String(partNumber)];
+  if (existingPart && existingPart.sha256 === actual) {
+    return json({
+      ok: true,
+      duplicate: true,
+      channel,
+      package_id: packageId,
+      kind,
+      part_number: partNumber,
+      etag: existingPart.etag,
+      bytes: existingPart.bytes,
+      sha256: actual,
+    });
+  }
+
+  const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, uploadId);
+  const part = await r2Upload.uploadPart(partNumber, bodyBytes);
+  const etag = part?.etag;
+  if (!etag) throw new HttpError(502, 'r2_part_failed');
+
+  state.parts ??= {};
+  state.parts[String(partNumber)] = {
+    partNumber,
+    etag,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+    uploaded_at: new Date().toISOString(),
+  };
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    kind,
+    part_number: partNumber,
+    etag,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+  });
+}
+
+async function listMultipartParts(env, channel, packageId, kind, uploadId) {
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const state = (metadata.uploads || {})[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  return json({
+    ok: true,
+    upload_id: uploadId,
+    key: state.key,
+    parts: Object.values(state.parts || {}),
+    part_size: state.partSize,
+    status: state.status,
+  });
+}
+
+async function completeMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  let body;
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+
+  const uploadId = body.upload_id;
+  const parts = Array.isArray(body.parts) ? body.parts : [];
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+  if (parts.length === 0) throw new HttpError(400, 'missing_parts');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  if (state.status === 'complete') {
+    return json({ ok: true, duplicate: true, channel, package_id: packageId, kind, status: 'complete' });
+  }
+
+  // Build the parts list from server-recorded state to avoid trusting the client.
+  const recorded = state.parts || {};
+  const r2Parts = [];
+  let totalBytes = 0;
+  for (const p of parts) {
+    const pn = Number(p.partNumber);
+    const rec = recorded[String(pn)];
+    if (!rec) throw new HttpError(409, 'unknown_part');
+    if (p.etag && p.etag !== rec.etag) throw new HttpError(409, 'etag_mismatch');
+    r2Parts.push({ partNumber: pn, etag: rec.etag });
+    totalBytes += rec.bytes;
+  }
+  // Ensure all recorded parts are included.
+  const recordedNums = Object.keys(recorded).map(Number).sort((a, b) => a - b);
+  if (r2Parts.length !== recordedNums.length) {
+    throw new HttpError(400, 'incomplete_part_set');
+  }
+
+  const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, uploadId);
+  await r2Upload.complete(r2Parts);
+
+  const finalSha = body.final_sha256 || state.final_sha256 || null;
+  metadata.files[kind] = {
+    key: state.key,
+    filename: state.filename,
+    bytes: totalBytes,
+    sha256: finalSha,
+    content_type: state.contentType,
+    uploaded_at: new Date().toISOString(),
+    multipart: true,
+  };
+  state.status = 'complete';
+  state.completed_at = new Date().toISOString();
+  delete uploads[kind];
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    kind,
+    filename: state.filename,
+    bytes: totalBytes,
+    sha256: finalSha,
+    status: 'complete',
+  });
+}
+
+async function abortMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  let body;
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+  const uploadId = body.upload_id;
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) {
+    // Nothing to abort locally; still try R2.
+  }
+  try {
+    const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(
+      state?.key || fileKey(channel, packageId, kind, 'placeholder'),
+      uploadId,
+    );
+    await r2Upload.abort();
+  } catch {
+    // Best effort.
+  }
+  if (state) delete uploads[kind];
+  await writeMetadata(env, channel, packageId, metadata);
+  return json({ ok: true, channel, package_id: packageId, kind, aborted: true });
+}
+
 /* ---------------------------------------------------------------- scheduled */
 
 async function scheduledHandler(event, env, ctx) {
@@ -1226,6 +1488,22 @@ async function scheduledHandler(event, env, ctx) {
       } catch {
         continue;
       }
+    }
+
+    // Abort abandoned multipart uploads (older than 1 day).
+    const uploads = metadata.uploads || {};
+    for (const [kind, state] of Object.entries(uploads)) {
+      if (!state || state.status === 'complete') continue;
+      const created = new Date(state.created_at || 0).getTime();
+      if (Date.now() - created < 24 * 3600 * 1000) continue;
+      try {
+        if (state.uploadId && state.key) {
+          const r2 = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, state.uploadId);
+          await r2.abort();
+        }
+      } catch { /* best effort */ }
+      delete uploads[kind];
+      await writeMetadata(env, channel, packageId, metadata);
     }
 
     if (confirmed) continue;
@@ -1331,6 +1609,50 @@ async function route(request, env) {
   }
   if (request.method === 'POST' && path.endsWith('/cleanup')) {
     return cleanupPackage(request, env, bodyBytes);
+  }
+
+  // Multipart upload routes.
+  const initMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/init$/);
+  if (request.method === 'POST' && initMatch) {
+    const packageId = requirePackageId(initMatch[1]);
+    const kind = initMatch[2];
+    const channel = requireChannel(new URL(request.url).searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return initMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
+  }
+  const partMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/parts\/(\d+)$/);
+  if (request.method === 'PUT' && partMatch) {
+    const packageId = requirePackageId(partMatch[1]);
+    const kind = partMatch[2];
+    const partNumber = Number(partMatch[3]);
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel'));
+    return uploadMultipartPart(request, env, bodyBytes, channel, packageId, kind, partNumber);
+  }
+  const listMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)$/);
+  if (request.method === 'GET' && listMatch) {
+    const packageId = requirePackageId(listMatch[1]);
+    const kind = listMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel'));
+    const uploadId = url.searchParams.get('upload_id');
+    if (!uploadId) return fail(400, 'missing_upload_id');
+    return listMultipartParts(env, channel, packageId, kind, uploadId);
+  }
+  const completeMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/complete$/);
+  if (request.method === 'POST' && completeMatch) {
+    const packageId = requirePackageId(completeMatch[1]);
+    const kind = completeMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return completeMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
+  }
+  const abortMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/abort$/);
+  if (request.method === 'POST' && abortMatch) {
+    const packageId = requirePackageId(abortMatch[1]);
+    const kind = abortMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return abortMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
   }
 
   return fail(404, 'not_found');
