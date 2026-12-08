@@ -14,8 +14,11 @@ The system is designed around:
 - quality control against real rendered output
 - human approval before publication
 - local-first operation: no paid AI, voice, editing or media service is required
-- scheduled YouTube publication through the official API when authorised
-- Telegram-based control and notifications (existing)
+- manual publishing mode by default: finished videos are delivered to Telegram
+  with complete YouTube metadata, and are not uploaded
+- scheduled YouTube publication through the official API when explicitly
+  enabled (`YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED=true`)
+- Telegram-based control, notifications and publishing-package delivery
 
 ## Platform (new in this branch)
 
@@ -43,12 +46,25 @@ python -m venv .venv
 | Production studio (FFmpeg/Pillow) | `shadow_platform/production/` |
 | Quality control | `production/quality.py` |
 | Publication gate + YouTube client | `publishing.py`, `youtube.py` |
+| Manual packages + Telegram delivery | `manual_publishing.py`, `delivery.py` |
+| Cloudflare package delivery (R2 + signed links) | `cloudflare/shadow-files/`, `shadow_platform/cloudflare.py` |
 | Analytics and growth | `analytics.py` |
 | Dashboard | `dashboard.py` |
 | Capability detection | `capabilities.py` |
 
+The long-term platform identity is **Odessa**, the autonomous media intelligence
+and production platform that operates every channel (Shadow Files, Football
+Odessa and future approved channels). The full vision, implemented/planned
+boundaries and roadmap are in
+[Odessa master architecture and roadmap](docs/ODESSA_MASTER_ARCHITECTURE.md).
+
 Documentation:
 
+- [Odessa master architecture and roadmap](docs/ODESSA_MASTER_ARCHITECTURE.md)
+- [Manual publishing mode (Telegram packages)](docs/MANUAL_PUBLISHING.md)
+- [Cloudflare delivery for publishing packages](docs/CLOUDFLARE_PUBLISHING.md)
+- [YouTube OAuth setup](docs/YOUTUBE_OAUTH_SETUP.md)
+- [Production demonstration](docs/PRODUCTION_DEMO.md)
 - [Repository audit](docs/AUDIT.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Operations and recovery](docs/OPERATIONS.md)
@@ -58,7 +74,24 @@ Documentation:
 
 ## Publication architecture
 
-The production publication path is:
+The default production publication path is **manual publishing mode**:
+
+Shadow Files
+→ completed video
+→ quality report (PASS/WARNING/FAIL)
+→ complete YouTube metadata package
+→ Telegram delivery (video, thumbnail, title, description, hashtags, tags,
+  category, playlist, intended channel, recommended time, sources, disclosures,
+  duration and resolution)
+→ manual publication by the owner
+→ recorded as manually published
+
+Nothing is uploaded in this mode. The video never reaches YouTube, no OAuth
+flow is started and no token is refreshed while
+`YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED=false` (the default). See
+[Manual publishing mode](docs/MANUAL_PUBLISHING.md).
+
+When the flag is set to `true`, the existing autonomous path is used:
 
 Shadow Files
 → completed video

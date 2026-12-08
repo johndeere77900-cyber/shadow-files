@@ -69,8 +69,22 @@ Never commit credentials. Provide at runtime:
 | `SHADOW_DATABASE_URL` | `sqlite:///…` database location |
 | `SHADOW_STORAGE_ROOT` | media root |
 | `SHADOW_OFFLINE` | `true` to disable network probing |
+| `YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED` | defaults to `false`; `true` re-enables autonomous YouTube uploads for approved publications |
+| `SHADOW_TELEGRAM_BOT_TOKEN` | manual publishing package delivery (secret, never logged) |
+| `SHADOW_TELEGRAM_CHAT_ID` | delivery chat for publishing packages |
+| `SHADOW_TELEGRAM_API_BASE` | Bot API base URL (default `https://api.telegram.org`) |
+| `SHADOW_TELEGRAM_MAX_DOCUMENT_BYTES` | document limit before the signed-link fallback (default 50 MiB) |
+| `SHADOW_DELIVERY_LINK_BASE_URL` | operator-run file host base URL for oversized packages |
+| `SHADOW_DELIVERY_LINK_SECRET` | HMAC secret for expiring package download links (secret) |
+| `SHADOW_DELIVERY_LINK_TTL_SECONDS` | signed link lifetime (default 7 days) |
+| `SHADOW_CLOUDFLARE_PUBLISHING_URL` | Cloudflare Worker base URL; enables R2 + Worker delivery instead of direct Telegram |
+| `SHADOW_CLOUDFLARE_PUBLISHING_SECRET` | shared HMAC secret with the Worker (secret, never logged) |
+| `SHADOW_CLOUDFLARE_LINK_TTL_SECONDS` | Worker signed link lifetime (default 7 days) |
 | `TAVILY_API_KEY` | existing optional research provider only |
 
 YouTube credentials are **files**, not environment variables:
 `credentials/<channel-slug>/youtube.json` with `client_id`, `client_secret`,
-`refresh_token`. The file is written with mode 600 and is git-ignored.
+`refresh_token` (plus granted scopes and the channel identity). The file is
+written with mode 600 and is git-ignored. Create it with the local OAuth flow —
+`python -m shadow_platform connect youtube --channel <slug>` — and never by
+pasting a token into a file by hand. Runbook: [`YOUTUBE_OAUTH_SETUP.md`](YOUTUBE_OAUTH_SETUP.md).

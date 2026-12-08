@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -227,25 +229,185 @@ def cmd_produce(args: argparse.Namespace) -> int:
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
+    from shadow_platform.errors import PlatformError
+
     services = _services(args)
     scope = services.scope(args.channel)
-    if args.action == "approve":
-        publication = services.publications.approve(
-            scope, args.publication, actor=args.actor, role=args.role
-        )
-    elif args.action == "reject":
-        publication = services.publications.reject(
-            scope, args.publication, actor=args.actor
-        )
-    else:
-        publication = services.publications.publish(
-            scope,
-            args.publication,
-            actor=args.actor,
-            privacy_status=args.privacy,
-        )
+    try:
+        if args.action == "approve":
+            publication = services.publications.approve(
+                scope, args.publication, actor=args.actor, role=args.role
+            )
+        elif args.action == "reject":
+            publication = services.publications.reject(
+                scope, args.publication, actor=args.actor
+            )
+        else:
+            publication = services.publications.publish(
+                scope,
+                args.publication,
+                actor=args.actor,
+                privacy_status=args.privacy,
+            )
+    except PlatformError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     _print(publication.as_dict())
     return 0
+
+
+def cmd_package(args: argparse.Namespace) -> int:
+    from shadow_platform.errors import PlatformError
+    from shadow_platform.manual_publishing import (
+        MANUAL_PUBLICATION_PENDING,
+        MANUALLY_PUBLISHED,
+        TELEGRAM_DELIVERED,
+        TELEGRAM_DELIVERY_FAILED,
+        TELEGRAM_DELIVERY_PENDING,
+    )
+
+    services = _services(args)
+    scope = services.scope(args.channel)
+    try:
+        if args.action == "list":
+            _print(
+                [
+                    package.summary()
+                    for package in services.packages.list_packages(scope)
+                ]
+            )
+            return 0
+
+        if args.action == "build":
+            publication_id = args.publication
+            if not publication_id:
+                publications = services.publications.list_publications(
+                    scope, limit=1
+                )
+                if not publications:
+                    print(
+                        "This channel has no publication to package. Run "
+                        "`produce` first or pass --publication.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                publication_id = publications[0].publication_id
+            package = services.packages.prepare(scope, publication_id)
+        else:
+            if not args.package:
+                print(
+                    f"--package is required for --action {args.action}.",
+                    file=sys.stderr,
+                )
+                return 2
+            if args.action == "deliver" or args.action == "retry":
+                package = services.packages.deliver(
+                    scope, args.package, force=args.force
+                )
+            elif args.action == "status":
+                package = services.packages.get(scope, args.package)
+            else:  # mark-published
+                package = services.packages.mark_published(
+                    scope,
+                    args.package,
+                    actor=args.actor,
+                    youtube_url=args.youtube_url,
+                    note=args.note,
+                )
+    except PlatformError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        services.connection.close()
+
+    _print(package.as_dict())
+    if package.status == TELEGRAM_DELIVERY_FAILED:
+        print(f"Delivery failed: {package.error}", file=sys.stderr)
+        return 2
+    if package.status == TELEGRAM_DELIVERY_PENDING:
+        print(f"Delivery pending: {package.error}", file=sys.stderr)
+        return 1
+    if package.status in {
+        TELEGRAM_DELIVERED,
+        MANUAL_PUBLICATION_PENDING,
+        MANUALLY_PUBLISHED,
+    }:
+        return 0
+    return 0
+
+
+def _oauth_client_config(args: argparse.Namespace):
+    from shadow_platform import oauth
+
+    if args.client_secrets:
+        return oauth.load_client_config(Path(args.client_secrets))
+
+    env_id = os.getenv("SHADOW_GOOGLE_CLIENT_ID", "").strip()
+    env_secret = os.getenv("SHADOW_GOOGLE_CLIENT_SECRET", "").strip()
+    if env_id and env_secret:
+        return oauth.OAuthClientConfig(env_id, env_secret)
+
+    print(
+        "Create a Google Cloud project, enable YouTube Data API v3, configure the "
+        "OAuth consent screen and create an OAuth client of type 'Desktop app'.\n"
+        "See docs/YOUTUBE_OAUTH_SETUP.md. Paste the client values below; they are "
+        "not echoed, logged or written anywhere except the credential file.",
+        file=sys.stderr,
+    )
+    client_id = input("OAuth client id: ").strip()
+    client_secret = getpass.getpass("OAuth client secret (hidden): ").strip()
+    return oauth.OAuthClientConfig(client_id=client_id, client_secret=client_secret)
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    from shadow_platform import oauth
+    from shadow_platform.errors import PlatformError
+
+    config = PlatformConfig.from_env(args.root)
+    services = PlatformServices.build(config)
+    channel = services.channels.find_by_slug(args.channel)
+    if channel is None:
+        try:
+            channel = services.channels.get(args.channel)
+        except Exception:  # noqa: BLE001 - reported below
+            channel = None
+    if channel is None:
+        print(f"Unknown channel: {args.channel}", file=sys.stderr)
+        return 2
+
+    if args.platform != "youtube":  # pragma: no cover - parser restricts this
+        print(f"Platform '{args.platform}' is not implemented.", file=sys.stderr)
+        return 2
+
+    try:
+        if args.action == "status":
+            status = oauth.inspect_connection(config, channel.slug)
+            _print(status.as_dict())
+            return 0 if status.connected else 1
+        if args.action == "disconnect":
+            _print(oauth.disconnect(config, channel.slug))
+            return 0
+
+        scopes = oauth.scopes_for(
+            monetary_analytics=args.monetary_analytics,
+            identity_scope=args.identity_scope,
+        )
+        result = oauth.connect_youtube(
+            config,
+            channel.slug,
+            client=_oauth_client_config(args),
+            scopes=scopes,
+            open_browser=not args.no_browser,
+            port=args.port,
+            timeout=args.timeout,
+        )
+        _print(result.as_dict())
+        return 0
+    except PlatformError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        services.connection.close()
 
 
 def cmd_worker(args: argparse.Namespace) -> int:
@@ -392,6 +554,55 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--role", default="owner")
     sub.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     sub.set_defaults(func=cmd_publish)
+
+    sub = subparsers.add_parser(
+        "package",
+        help="build, deliver, retry or record a manual publishing package",
+    )
+    sub.add_argument("--channel", required=True)
+    sub.add_argument(
+        "--action",
+        choices=["build", "deliver", "retry", "status", "list", "mark-published"],
+        default="status",
+        help="build a package, deliver/retry it, or record the manual result",
+    )
+    sub.add_argument("--package", help="package id")
+    sub.add_argument("--publication", help="publication id (default: latest)")
+    sub.add_argument("--actor", default="cli")
+    sub.add_argument("--youtube-url", help="URL of the manually published video")
+    sub.add_argument("--note", default="")
+    sub.add_argument("--force", action="store_true", help="resend even if delivered")
+    sub.set_defaults(func=cmd_package)
+
+    sub = subparsers.add_parser(
+        "connect", help="connect a channel to a publishing platform (OAuth)"
+    )
+    sub.add_argument("platform", choices=["youtube"])
+    sub.add_argument("--channel", required=True)
+    sub.add_argument(
+        "--action",
+        choices=["connect", "status", "disconnect"],
+        default="connect",
+        help="connect (default), verify the stored credential, or disable it",
+    )
+    sub.add_argument(
+        "--client-secrets",
+        help="path to the downloaded Google OAuth client JSON (desktop app)",
+    )
+    sub.add_argument(
+        "--monetary-analytics",
+        action="store_true",
+        help="also request the monetary analytics scope (opt-in)",
+    )
+    sub.add_argument(
+        "--identity-scope",
+        action="store_true",
+        help="also request youtube.readonly so the channel name can be verified",
+    )
+    sub.add_argument("--no-browser", action="store_true")
+    sub.add_argument("--port", type=int, default=0, help="loopback callback port")
+    sub.add_argument("--timeout", type=float, default=300.0)
+    sub.set_defaults(func=cmd_connect)
 
     sub = subparsers.add_parser("worker", help="run a production worker")
     sub.add_argument("--worker-id", default="worker-1")

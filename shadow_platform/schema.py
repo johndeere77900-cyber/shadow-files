@@ -352,6 +352,141 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON analytics_metrics(channel_id, metric, collected_at);
         """,
     ),
+    (
+        5,
+        """
+        -- Manual publishing mode: one durable publishing package per
+        -- channel and project, delivered to Telegram and published by a
+        -- human. Additive only; the publications table is untouched.
+        CREATE TABLE IF NOT EXISTS publishing_packages (
+            package_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            publication_id TEXT NOT NULL,
+            render_id TEXT,
+            status TEXT NOT NULL,
+            channel_slug TEXT NOT NULL,
+            channel_name TEXT NOT NULL,
+            intended_channel TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            hashtags TEXT NOT NULL DEFAULT '[]',
+            tags TEXT NOT NULL DEFAULT '[]',
+            category_id TEXT NOT NULL DEFAULT '',
+            category_name TEXT NOT NULL DEFAULT '',
+            playlist TEXT NOT NULL DEFAULT '',
+            recommended_publish_at TEXT,
+            sources TEXT NOT NULL DEFAULT '[]',
+            disclosures TEXT NOT NULL DEFAULT '[]',
+            duration_seconds REAL,
+            width INTEGER,
+            height INTEGER,
+            video_path TEXT NOT NULL DEFAULT '',
+            thumbnail_path TEXT,
+            video_bytes INTEGER,
+            thumbnail_bytes INTEGER,
+            video_sha256 TEXT,
+            thumbnail_sha256 TEXT,
+            delivery_method TEXT,
+            delivery_links TEXT NOT NULL DEFAULT '[]',
+            video_message_id INTEGER,
+            thumbnail_photo_message_id INTEGER,
+            thumbnail_document_message_id INTEGER,
+            text_message_ids TEXT NOT NULL DEFAULT '[]',
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
+            delivered_at TEXT,
+            manual_published_at TEXT,
+            youtube_url TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE,
+            UNIQUE (channel_id, project_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_publishing_packages_channel
+            ON publishing_packages(channel_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_publishing_packages_status
+            ON publishing_packages(status);
+        """,
+    ),
+    (
+        6,
+        """
+        -- R2 media lifecycle, Telegram confirmation and YouTube registration.
+        ALTER TABLE publishing_packages ADD COLUMN retention_deadline TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_status TEXT NOT NULL DEFAULT 'none';
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_error TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE publishing_packages ADD COLUMN last_cleanup_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN last_warning_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN warning_level TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN published_confirmed_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN confirmed_by TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN confirmation_message_id INTEGER;
+
+        CREATE TABLE IF NOT EXISTS r2_cleanup_state (
+            package_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            cleanup_status TEXT NOT NULL DEFAULT 'none',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            completed_at TEXT,
+            last_attempt_at TEXT,
+            FOREIGN KEY (package_id) REFERENCES publishing_packages(package_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS youtube_url_registrations (
+            registration_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            youtube_url TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            registered_by TEXT NOT NULL,
+            registered_at TEXT NOT NULL,
+            corrected_from TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'pending',
+            verified_at TEXT,
+            verification_error TEXT,
+            audit_note TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (package_id) REFERENCES publishing_packages(package_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_youtube_reg_channel
+            ON youtube_url_registrations(channel_id, registered_at);
+
+        CREATE TABLE IF NOT EXISTS youtube_performance_snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            package_id TEXT,
+            collected_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            metrics TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_youtube_snap_channel_video
+            ON youtube_performance_snapshots(channel_id, video_id, collected_at);
+
+        CREATE TABLE IF NOT EXISTS learning_recommendations (
+            recommendation_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            evidence TEXT NOT NULL DEFAULT '{}',
+            recommendation TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'proposed',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE
+        );
+        """,
+    ),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

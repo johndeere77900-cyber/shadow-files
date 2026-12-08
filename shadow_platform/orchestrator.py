@@ -23,6 +23,11 @@ from shadow_platform.config import PlatformConfig
 from shadow_platform.db import iso, open_platform_database, utcnow
 from shadow_platform.errors import PlatformError
 from shadow_platform.jobs import JobQueue
+from shadow_platform.manual_publishing import (
+    MANUAL_PUBLICATION_PENDING,
+    TELEGRAM_DELIVERED,
+    ManualPublishingService,
+)
 from shadow_platform.models import ModelRegistry
 from shadow_platform.production.assets import AssetLibrary
 from shadow_platform.production.narration import NarrationEngine
@@ -72,6 +77,8 @@ class ProductionRun:
     publication_id: str | None = None
     script_id: str | None = None
     render_id: str | None = None
+    package_id: str | None = None
+    package_status: str | None = None
     ok: bool = False
 
     @property
@@ -90,6 +97,8 @@ class ProductionRun:
             "publication_id": self.publication_id,
             "script_id": self.script_id,
             "render_id": self.render_id,
+            "package_id": self.package_id,
+            "package_status": self.package_status,
         }
 
 
@@ -122,6 +131,7 @@ class PlatformServices:
         self.thumbnails = ThumbnailStudio(capabilities)
         self.quality = QualityController(config, capabilities, connection)
         self.publications = PublicationService(connection, config)
+        self.packages = ManualPublishingService(connection, config)
         self.jobs = JobQueue(connection)
         self.workers = WorkerRegistry(connection)
         self.models = ModelRegistry(connection)
@@ -362,9 +372,9 @@ class Orchestrator:
                 title=script.body["title"],
                 description=script.body["description"],
                 tags=script.body["tags"],
+                thumbnail_path=thumbnail_path,
             )
             run.publication_id = publication.publication_id
-            self._set_status(scope, project_id, "AWAITING_APPROVAL")
             stages.append(
                 StageResult(
                     "publication",
@@ -372,6 +382,61 @@ class Orchestrator:
                     f"awaiting human approval ({publication.publication_id})",
                 )
             )
+            if services.config.autonomous_publishing_enabled:
+                self._set_status(scope, project_id, "AWAITING_APPROVAL")
+                stages.append(
+                    StageResult(
+                        "package",
+                        SKIPPED,
+                        "autonomous publishing is enabled; no manual package built",
+                    )
+                )
+            else:
+                # Manual publishing mode: the production is complete, so the
+                # package is assembled and delivered. Nothing is uploaded.
+                self._set_status(scope, project_id, "PRODUCTION_COMPLETE")
+                try:
+                    package = services.packages.prepare(
+                        scope, publication.publication_id
+                    )
+                    run.package_id = package.package_id
+                    stages.append(
+                        StageResult(
+                            "package",
+                            OK,
+                            f"{package.status} ({package.package_id})",
+                            {"package_id": package.package_id},
+                        )
+                    )
+                    package = services.packages.deliver(scope, package.package_id)
+                    run.package_status = package.status
+                    delivered = package.status in {
+                        TELEGRAM_DELIVERED,
+                        MANUAL_PUBLICATION_PENDING,
+                    }
+                    stages.append(
+                        StageResult(
+                            "telegram",
+                            OK if delivered else DEGRADED,
+                            package.status
+                            + (f": {package.error}" if package.error else ""),
+                            {
+                                "package_id": package.package_id,
+                                "delivery_method": package.delivery_method,
+                            },
+                        )
+                    )
+                except Exception as exc:  # package failure never loses the render
+                    run.package_status = "PACKAGE_FAILED"
+                    stages.append(StageResult("package", DEGRADED, str(exc)))
+                    services.audit.record(
+                        actor=actor,
+                        action="package.prepare",
+                        target=project_id,
+                        channel_id=scope.channel_id,
+                        result="FAILED",
+                        detail={"error": str(exc)},
+                    )
         elif quality.overall == "PASS":
             self._set_status(scope, project_id, "QC_PASSED")
         else:

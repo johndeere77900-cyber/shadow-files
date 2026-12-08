@@ -1,0 +1,15 @@
+{
+  "name": "shadow-files-publishing-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shadow Files manual publishing delivery Worker (R2 + Telegram handoff)",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.42.0"
+  }
+}

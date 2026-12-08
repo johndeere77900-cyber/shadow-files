@@ -1,0 +1,1684 @@
+/**
+ * Shadow Files — Cloudflare publishing Worker.
+ *
+ * Scope: this Worker is the secure delivery and integration layer for manual
+ * publishing mode. It stores a completed publishing package (video,
+ * thumbnail, metadata) in the dedicated R2 bucket, issues time-limited signed
+ * download links, and hands the package to the owner's Telegram chat. It
+ * never renders video, never runs FFmpeg/Piper and never uploads to YouTube.
+ *
+ * Guarantees enforced here:
+ *
+ * - every management request is authenticated with an HMAC signature over
+ *   method + path + timestamp + body hash, and rejected when the timestamp is
+ *   stale (replay window);
+ * - a package is scoped to exactly one channel; a channel can never read,
+ *   deliver or download another channel's package;
+ * - a duplicate delivery attempt never re-sends a part Telegram already
+ *   confirmed with a `message_id`;
+ * - delivery is only reported as successful when Telegram answers `ok: true`
+ *   with a numeric `message_id`;
+ * - tokens are never echoed in a response, an error or a log line;
+ * - autonomous publication is refused here as well as in the platform.
+ */
+
+const SERVICE = 'shadow-files-publishing';
+const WORKER_VERSION = '1.1.0';
+const AUTH_WINDOW_SECONDS = 300;
+const RETENTION_DAYS = 7;
+const WARNING_DAYS = 30;
+const CLEANUP_STATUSES = new Set(['none', 'pending', 'complete', 'failed']);
+
+const KINDS = {
+  video: {
+    contentTypes: ['video/mp4', 'application/octet-stream'],
+    field: 'document',
+  },
+  thumbnail: {
+    contentTypes: ['image/png', 'image/jpeg', 'image/webp'],
+    field: 'photo',
+  },
+};
+
+class HttpError extends Error {
+  constructor(status, code, extra = {}) {
+    super(code);
+    this.status = status;
+    this.code = code;
+    this.extra = extra;
+  }
+}
+
+/* ------------------------------------------------------------------ utils */
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...headers,
+    },
+  });
+}
+
+function fail(status, code, extra = {}) {
+  return json({ ok: false, error: code, ...extra }, status);
+}
+
+function hex(buffer) {
+  return [...new Uint8Array(buffer)]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function sha256Hex(bytes) {
+  return hex(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+function textBytes(value) {
+  return new TextEncoder().encode(value);
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    textBytes(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, textBytes(message));
+  return hex(signature);
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let index = 0; index < a.length; index += 1) {
+    diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
+  }
+  return diff === 0;
+}
+
+function linkSecret(env) {
+  // A dedicated secret is preferred; otherwise derive one from the Worker
+  // secret so an operator only has to manage a single value.
+  return env.SHADOW_LINK_SECRET || `shadow-files-link::${env.SHADOW_WORKER_SECRET}`;
+}
+
+function intEnv(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/* -------------------------------------------------------------- validation */
+
+const CHANNEL_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const PACKAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+
+function requireChannel(value) {
+  if (typeof value !== 'string' || !CHANNEL_RE.test(value)) {
+    throw new HttpError(400, 'invalid_channel');
+  }
+  return value;
+}
+
+function requirePackageId(value) {
+  if (typeof value !== 'string' || !PACKAGE_RE.test(value)) {
+    throw new HttpError(400, 'invalid_package_id');
+  }
+  return value;
+}
+
+function safeFilename(value, fallback) {
+  const candidate = typeof value === 'string' ? value.split('/').pop() : '';
+  const cleaned = (candidate || '').replace(/[^\w.\- ]+/g, '_').trim();
+  return cleaned || fallback;
+}
+
+function metadataKey(channel, packageId) {
+  return `packages/${channel}/${packageId}/metadata.json`;
+}
+
+function fileKey(channel, packageId, kind, filename) {
+  return `packages/${channel}/${packageId}/${kind}/${filename}`;
+}
+
+/* ---------------------------------------------------------- authentication */
+
+async function authenticate(request, env, bodyBytes) {
+  if (!env.SHADOW_WORKER_SECRET) {
+    throw new HttpError(503, 'worker_secret_not_configured');
+  }
+
+  const timestamp = request.headers.get('x-shadow-timestamp');
+  const signature = request.headers.get('x-shadow-signature');
+  if (!timestamp || !signature) {
+    throw new HttpError(401, 'missing_signature');
+  }
+
+  const seconds = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(seconds)) {
+    throw new HttpError(401, 'invalid_timestamp');
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - seconds) > AUTH_WINDOW_SECONDS) {
+    throw new HttpError(401, 'stale_timestamp');
+  }
+
+  const url = new URL(request.url);
+  const bodyHash = await sha256Hex(bodyBytes);
+  const canonical = [
+    request.method.toUpperCase(),
+    url.pathname,
+    timestamp,
+    bodyHash,
+  ].join('\n');
+  const expected = await hmacHex(env.SHADOW_WORKER_SECRET, canonical);
+
+  if (!timingSafeEqual(expected, signature.trim().toLowerCase())) {
+    throw new HttpError(401, 'invalid_signature');
+  }
+}
+
+/* -------------------------------------------------------------------- R2 IO */
+
+async function readMetadata(env, channel, packageId) {
+  const object = await env.PUBLISHING_BUCKET.get(metadataKey(channel, packageId));
+  if (!object) {
+    return null;
+  }
+  return JSON.parse(await object.text());
+}
+
+async function writeMetadata(env, channel, packageId, metadata) {
+  metadata.updated_at = new Date().toISOString();
+  await env.PUBLISHING_BUCKET.put(
+    metadataKey(channel, packageId),
+    JSON.stringify(metadata, null, 2),
+    {
+      httpMetadata: { contentType: 'application/json' },
+      customMetadata: {
+        channel,
+        package_id: packageId,
+        status: metadata.delivery?.status ?? 'PACKAGE_READY',
+      },
+    },
+  );
+  return metadata;
+}
+
+/* ------------------------------------------------------------------ routes */
+
+async function health(env) {
+  return json({
+    ok: true,
+    service: SERVICE,
+    version: WORKER_VERSION,
+    mode: 'manual',
+    autonomous_publishing: false,
+    bucket_bound: Boolean(env.PUBLISHING_BUCKET),
+    telegram_configured: Boolean(env.TELEGRAM_TOKEN && env.TELEGRAM_CHAT_ID),
+    worker_secret_configured: Boolean(env.SHADOW_WORKER_SECRET),
+  });
+}
+
+async function createPackage(request, env, bodyBytes) {
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bodyBytes));
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  const channelSlug = requireChannel(body.channel?.slug);
+  const packageId = requirePackageId(body.package?.package_id);
+
+  if (!body.channel?.id || !body.channel?.name) {
+    throw new HttpError(400, 'missing_channel_identity');
+  }
+  if (!body.package?.project_id || !body.package?.publication_id) {
+    throw new HttpError(400, 'missing_package_identity');
+  }
+  if (body.package.channel_slug && body.package.channel_slug !== channelSlug) {
+    throw new HttpError(409, 'channel_mismatch');
+  }
+  if (typeof body.telegram_text !== 'string' || !body.telegram_text.trim()) {
+    throw new HttpError(400, 'missing_telegram_text');
+  }
+
+  const existing = await readMetadata(env, channelSlug, packageId);
+  const now = new Date().toISOString();
+  const retentionDeadline = new Date(Date.now() + RETENTION_DAYS * 24 * 3600 * 1000).toISOString();
+  const metadata = {
+    package_id: packageId,
+    channel: {
+      id: String(body.channel.id),
+      slug: channelSlug,
+      name: String(body.channel.name),
+    },
+    project_id: String(body.package.project_id),
+    publication_id: String(body.package.publication_id),
+    intended_channel: String(body.package.intended_channel || body.channel.name),
+    metadata: {
+      title: String(body.package.title || ''),
+      description: String(body.package.description || ''),
+      hashtags: body.package.hashtags || [],
+      tags: body.package.tags || [],
+      category_id: String(body.package.category_id || ''),
+      category_name: String(body.package.category_name || ''),
+      playlist: String(body.package.playlist || ''),
+      recommended_publish_at: body.package.recommended_publish_at || null,
+      sources: body.package.sources || [],
+      disclosures: body.package.disclosures || [],
+      duration_seconds: body.package.duration_seconds ?? null,
+      resolution: body.package.resolution || null,
+    },
+    telegram_text: body.telegram_text,
+    files: existing?.files ?? {},
+    retention_deadline: existing?.retention_deadline ?? retentionDeadline,
+    cleanup: existing?.cleanup ?? {
+      status: 'none',
+      attempts: 0,
+      error: null,
+      completed_at: null,
+      last_attempt_at: null,
+      last_warning_at: null,
+      warning_level: null,
+      confirmed_at: null,
+      confirmed_by: null,
+      confirmed_chat_id: null,
+      confirmed_message_id: null,
+      processed_callbacks: [],
+    },
+    delivery: existing?.delivery ?? {
+      status: 'PACKAGE_READY',
+      attempts: 0,
+      parts: {},
+      delivered_at: null,
+      error: null,
+    },
+    uploads: existing?.uploads ?? {},
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+  };
+
+  await writeMetadata(env, channelSlug, packageId, metadata);
+
+  return json(
+    {
+      ok: true,
+      created: !existing,
+      duplicate: Boolean(existing),
+      package_id: packageId,
+      channel: channelSlug,
+      status: metadata.delivery.status,
+      files: Object.fromEntries(
+        Object.entries(metadata.files).map(([kind, file]) => [kind, {
+          bytes: file.bytes,
+          sha256: file.sha256,
+          filename: file.filename,
+        }]),
+      ),
+    },
+    existing ? 200 : 201,
+  );
+}
+
+async function getPackage(request, env) {
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel'));
+  const packageId = requirePackageId(url.searchParams.get('package_id'));
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    throw new HttpError(404, 'package_not_found');
+  }
+  const links = await signedLinks(request, env, metadata);
+  const cleanup = metadata.cleanup || {};
+  const ageMs = Date.now() - new Date(metadata.created_at).getTime();
+  const ageDays = Math.floor(ageMs / (24 * 3600 * 1000));
+  const mediaBytes = Object.values(metadata.files || {}).reduce(
+    (sum, file) => sum + (Number(file?.bytes) || 0),
+    0,
+  );
+  return json({
+    ok: true,
+    package_id: packageId,
+    channel,
+    status: metadata.delivery.status,
+    attempts: metadata.delivery.attempts,
+    error: metadata.delivery.error,
+    delivered_at: metadata.delivery.delivered_at,
+    parts: metadata.delivery.parts,
+    files: Object.fromEntries(
+      Object.entries(metadata.files).map(([kind, file]) => [kind, {
+        bytes: file.bytes,
+        sha256: file.sha256,
+        filename: file.filename,
+      }]),
+    ),
+    links,
+    retention_deadline: metadata.retention_deadline,
+    cleanup_status: cleanup.status || 'none',
+    cleanup_pending: cleanup.status === 'pending' || cleanup.status === 'failed',
+    cleanup_complete: cleanup.status === 'complete',
+    cleanup_error: cleanup.error || null,
+    cleanup_attempts: cleanup.attempts || 0,
+    last_warning_at: cleanup.last_warning_at || null,
+    warning_level: cleanup.warning_level || null,
+    confirmed_at: cleanup.confirmed_at || null,
+    confirmed_by: cleanup.confirmed_by || null,
+    package_age_days: ageDays,
+    media_bytes: mediaBytes,
+  });
+}
+
+async function uploadFile(request, env, bodyBytes) {
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel'));
+  const packageId = requirePackageId(url.pathname.split('/')[3]);
+  const kind = url.pathname.split('/').pop();
+  const spec = KINDS[kind];
+  if (!spec) {
+    throw new HttpError(400, 'invalid_file_kind');
+  }
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    throw new HttpError(404, 'package_not_found');
+  }
+
+  const maxBytes = intEnv(env.MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  if (bodyBytes.byteLength === 0) {
+    throw new HttpError(400, 'empty_file');
+  }
+  if (bodyBytes.byteLength > maxBytes) {
+    throw new HttpError(413, 'file_too_large', { max_bytes: maxBytes });
+  }
+
+  const contentType = (request.headers.get('content-type') || '').split(';')[0].trim();
+  if (contentType && !spec.contentTypes.includes(contentType)) {
+    throw new HttpError(415, 'unsupported_content_type', { kind });
+  }
+
+  const declared = (request.headers.get('x-shadow-sha256') || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(declared)) {
+    throw new HttpError(400, 'missing_checksum');
+  }
+  const actual = await sha256Hex(bodyBytes);
+  if (!timingSafeEqual(actual, declared)) {
+    throw new HttpError(422, 'checksum_mismatch');
+  }
+
+  const filename = safeFilename(
+    url.searchParams.get('filename'),
+    kind === 'video' ? 'video.mp4' : 'thumbnail.png',
+  );
+  if (kind === 'video' && !filename.toLowerCase().endsWith('.mp4')) {
+    throw new HttpError(400, 'invalid_video_filename');
+  }
+  if (
+    kind === 'thumbnail' &&
+    !/\.(png|jpe?g|webp)$/i.test(filename)
+  ) {
+    throw new HttpError(400, 'invalid_thumbnail_filename');
+  }
+
+  const key = fileKey(channel, packageId, kind, filename);
+  await env.PUBLISHING_BUCKET.put(key, bodyBytes, {
+    httpMetadata: { contentType: contentType || spec.contentTypes[0] },
+    customMetadata: {
+      channel,
+      package_id: packageId,
+      kind,
+      original_filename: filename,
+    },
+  });
+
+  metadata.files[kind] = {
+    key,
+    filename,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+    content_type: contentType || spec.contentTypes[0],
+    uploaded_at: new Date().toISOString(),
+  };
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    kind,
+    filename,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+  });
+}
+
+/* --------------------------------------------------------------- Telegram */
+
+function telegramSettings(env) {
+  if (!env.TELEGRAM_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    throw new HttpError(503, 'telegram_not_configured');
+  }
+  return {
+    token: env.TELEGRAM_TOKEN,
+    chatId: String(env.TELEGRAM_CHAT_ID),
+    apiBase: (env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, ''),
+  };
+}
+
+async function telegramCall(env, method, fields, file) {
+  const { token, apiBase } = telegramSettings(env);
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) {
+    form.append(name, String(value));
+  }
+  if (file) {
+    form.append(
+      file.field,
+      new File([file.bytes], file.filename, { type: file.contentType }),
+      file.filename,
+    );
+  }
+
+  let response;
+  try {
+    response = await fetch(`${apiBase}/bot${token}/${method}`, {
+      method: 'POST',
+      body: form,
+    });
+  } catch {
+    // Never surface the URL: it contains the bot token.
+    throw new HttpError(502, 'telegram_unreachable');
+  }
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!payload || payload.ok !== true) {
+    const description =
+      payload && typeof payload.description === 'string'
+        ? payload.description.slice(0, 200)
+        : 'no description';
+    throw new HttpError(502, 'telegram_refused', {
+      telegram_status: response.status,
+      telegram_description: description,
+    });
+  }
+
+  const messageId = payload.result?.message_id;
+  if (!Number.isInteger(messageId)) {
+    throw new HttpError(502, 'telegram_unconfirmed');
+  }
+  return messageId;
+}
+
+function splitText(text, limit = 4096) {
+  if (text.length <= limit) {
+    return [text];
+  }
+  const chunks = [];
+  let current = '';
+  for (const line of text.split('\n')) {
+    if ((current + '\n' + line).length > limit) {
+      if (current) chunks.push(current);
+      current = line.slice(0, limit);
+    } else {
+      current = current ? `${current}\n${line}` : line;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/* ------------------------------------------------------------ signed links */
+
+async function signFile(env, channel, packageId, kind, expires) {
+  return hmacHex(linkSecret(env), `${channel}:${packageId}:${kind}:${expires}`);
+}
+
+async function signedLinks(request, env, metadata) {
+  const ttl = intEnv(env.LINK_TTL_SECONDS, 7 * 24 * 3600);
+  const expires = Math.floor(Date.now() / 1000) + ttl;
+  const base = new URL(request.url).origin;
+  const links = {};
+  for (const kind of Object.keys(metadata.files)) {
+    const signature = await signFile(
+      env,
+      metadata.channel.slug,
+      metadata.package_id,
+      kind,
+      expires,
+    );
+    links[kind] =
+      `${base}/v1/packages/${metadata.package_id}/files/${kind}` +
+      `?channel=${encodeURIComponent(metadata.channel.slug)}` +
+      `&expires=${expires}&sig=${signature}`;
+  }
+  return links;
+}
+
+async function downloadFile(request, env) {
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel'));
+  const expires = Number.parseInt(url.searchParams.get('expires') || '', 10);
+  const signature = (url.searchParams.get('sig') || '').toLowerCase();
+  const kind = url.pathname.split('/').pop();
+
+  if (!KINDS[kind]) {
+    throw new HttpError(400, 'invalid_file_kind');
+  }
+  if (!Number.isFinite(expires) || !signature) {
+    throw new HttpError(403, 'invalid_link');
+  }
+  if (expires < Math.floor(Date.now() / 1000)) {
+    throw new HttpError(403, 'link_expired');
+  }
+
+  const packageId = requirePackageId(url.pathname.split('/')[3]);
+  const expected = await signFile(env, channel, packageId, kind, expires);
+  if (!timingSafeEqual(expected, signature)) {
+    throw new HttpError(403, 'invalid_link');
+  }
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata || !metadata.files[kind]) {
+    throw new HttpError(404, 'file_not_found');
+  }
+
+  const object = await env.PUBLISHING_BUCKET.get(metadata.files[kind].key);
+  if (!object) {
+    throw new HttpError(404, 'file_not_found');
+  }
+
+  return new Response(object.body, {
+    status: 200,
+    headers: {
+      'content-type': metadata.files[kind].content_type,
+      'content-length': String(metadata.files[kind].bytes),
+      'content-disposition': `attachment; filename="${metadata.files[kind].filename}"`,
+      'cache-control': 'private, max-age=0, no-store',
+    },
+  });
+}
+
+/* ------------------------------------------------------------------ deliver */
+
+async function deliverPackage(request, env, bodyBytes) {
+  let body = {};
+  try {
+    body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  const force = body.force === true;
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel'));
+  const packageId = requirePackageId(url.pathname.split('/')[3]);
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    throw new HttpError(404, 'package_not_found');
+  }
+  if (!metadata.files.video) {
+    throw new HttpError(409, 'video_not_uploaded');
+  }
+
+  const delivery = metadata.delivery;
+  if (
+    !force &&
+    ['TELEGRAM_DELIVERED', 'MANUAL_PUBLICATION_PENDING'].includes(delivery.status)
+  ) {
+    return json({
+      ok: true,
+      duplicate: true,
+      channel,
+      package_id: packageId,
+      status: delivery.status,
+      parts: delivery.parts,
+      links: await signedLinks(request, env, metadata),
+    });
+  }
+
+  delivery.status = 'TELEGRAM_DELIVERY_PENDING';
+  delivery.attempts = (delivery.attempts || 0) + 1;
+  delivery.error = null;
+  delivery.parts ??= {};
+  await writeMetadata(env, channel, packageId, metadata);
+
+  const maxDocument = intEnv(env.TELEGRAM_MAX_DOCUMENT_BYTES, 50 * 1024 * 1024);
+  const chatId = telegramSettings(env).chatId;
+
+  try {
+    // 1. the video, as a document when Telegram accepts the size
+    if (!delivery.parts.video) {
+      const video = metadata.files.video;
+      if (video.bytes <= maxDocument) {
+        const bytes = new Uint8Array(
+          await (await env.PUBLISHING_BUCKET.get(video.key)).arrayBuffer(),
+        );
+        const messageId = await telegramCall(
+          env,
+          'sendDocument',
+          {
+            chat_id: chatId,
+            caption: `${metadata.metadata.title} — ${metadata.channel.name}`.slice(0, 1024),
+          },
+          {
+            field: 'document',
+            bytes,
+            filename: video.filename,
+            contentType: video.content_type || 'video/mp4',
+          },
+        );
+        delivery.parts.video = { message_id: messageId, method: 'document' };
+        delivery.method = 'document';
+      } else {
+        const links = await signedLinks(request, env, metadata);
+        const expires = new URL(links.video).searchParams.get('expires');
+        const message = [
+          `${metadata.metadata.title} — ${metadata.channel.name}`,
+          '',
+          `The video is ${metadata.files.video.bytes} bytes, above Telegram's ` +
+            `${maxDocument}-byte document limit. Download it from the signed links below.`,
+          '',
+          `Video: ${links.video}`,
+          links.thumbnail ? `Thumbnail: ${links.thumbnail}` : '',
+          '',
+          `Links expire at ${new Date(Number(expires) * 1000).toISOString()}.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        const messageId = await telegramCall(env, 'sendMessage', {
+          chat_id: chatId,
+          text: message,
+          disable_web_page_preview: 'true',
+        });
+        delivery.parts.video = { message_id: messageId, method: 'link' };
+        delivery.method = 'link';
+        delivery.links = links;
+      }
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+
+    // 2. the thumbnail: as an image and as the original document
+    if (metadata.files.thumbnail && !delivery.parts.thumbnail_photo) {
+      const thumbnail = metadata.files.thumbnail;
+      const bytes = new Uint8Array(
+        await (await env.PUBLISHING_BUCKET.get(thumbnail.key)).arrayBuffer(),
+      );
+      const messageId = await telegramCall(
+        env,
+        'sendPhoto',
+        { chat_id: chatId },
+        {
+          field: 'photo',
+          bytes,
+          filename: thumbnail.filename,
+          contentType: thumbnail.content_type || 'image/png',
+        },
+      );
+      delivery.parts.thumbnail_photo = { message_id: messageId };
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+    if (metadata.files.thumbnail && !delivery.parts.thumbnail_document) {
+      const thumbnail = metadata.files.thumbnail;
+      const bytes = new Uint8Array(
+        await (await env.PUBLISHING_BUCKET.get(thumbnail.key)).arrayBuffer(),
+      );
+      const messageId = await telegramCall(
+        env,
+        'sendDocument',
+        {
+          chat_id: chatId,
+          caption: `Thumbnail — ${metadata.channel.name}`.slice(0, 1024),
+        },
+        {
+          field: 'document',
+          bytes,
+          filename: thumbnail.filename,
+          contentType: thumbnail.content_type || 'image/png',
+        },
+      );
+      delivery.parts.thumbnail_document = { message_id: messageId };
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+
+    // 3. the metadata package itself
+    if (!delivery.parts.metadata) {
+      const ids = [];
+      const chunks = splitText(metadata.telegram_text);
+      const replyMarkup = JSON.stringify({
+        inline_keyboard: [
+          [
+            {
+              text: 'Confirm manual publication',
+              callback_data: `confirm:${channel}:${packageId}`,
+            },
+          ],
+        ],
+      });
+      for (let index = 0; index < chunks.length; index += 1) {
+        const fields = {
+          chat_id: chatId,
+          text: chunks[index],
+          disable_web_page_preview: 'true',
+        };
+        if (index === chunks.length - 1) {
+          fields.reply_markup = replyMarkup;
+        }
+        ids.push(await telegramCall(env, 'sendMessage', fields));
+      }
+      delivery.parts.metadata = { message_ids: ids };
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+  } catch (error) {
+    const code = error instanceof HttpError ? error.code : 'delivery_failed';
+    delivery.status = 'TELEGRAM_DELIVERY_FAILED';
+    delivery.error = code;
+    await writeMetadata(env, channel, packageId, metadata);
+    return json(
+      {
+        ok: false,
+        error: code,
+        channel,
+        package_id: packageId,
+        status: delivery.status,
+        attempts: delivery.attempts,
+        parts: delivery.parts,
+        telegram_description:
+          error instanceof HttpError ? error.extra.telegram_description : undefined,
+      },
+      502,
+    );
+  }
+
+  delivery.status = 'MANUAL_PUBLICATION_PENDING';
+  delivery.delivered_at = new Date().toISOString();
+  delivery.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    status: delivery.status,
+    attempts: delivery.attempts,
+    parts: delivery.parts,
+    delivered_at: delivery.delivered_at,
+    links: await signedLinks(request, env, metadata),
+    published_to_youtube: false,
+  });
+}
+
+/* ------------------------------------------------------------------ cleanup */
+
+async function cleanupPackage(request, env, bodyBytes) {
+  let body = {};
+  try {
+    body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel') || body.channel);
+  const packageId = requirePackageId(url.searchParams.get('package_id') || body.package_id || url.pathname.split('/')[3]);
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    throw new HttpError(404, 'package_not_found');
+  }
+
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+
+  const cleanup = metadata.cleanup;
+  if (cleanup.status === 'complete') {
+    return json({
+      ok: true,
+      duplicate: true,
+      channel,
+      package_id: packageId,
+      cleanup_status: 'complete',
+      cleanup_complete: true,
+      attempts: cleanup.attempts || 0,
+    });
+  }
+
+  // Deletion is only ever permitted after explicit owner confirmation.
+  // There is no force override: an unconfirmed package must never lose
+  // its media through this endpoint.
+  if (!cleanup.confirmed_at) {
+    throw new HttpError(409, 'publication_not_confirmed');
+  }
+
+  cleanup.status = 'pending';
+  cleanup.attempts = (cleanup.attempts || 0) + 1;
+  cleanup.last_attempt_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  const targets = [];
+  if (metadata.files?.video?.key) targets.push(['video', metadata.files.video.key]);
+  if (metadata.files?.thumbnail?.key) targets.push(['thumbnail', metadata.files.thumbnail.key]);
+
+  const results = { video: null, thumbnail: null };
+  let failed = null;
+  for (const [kind, key] of targets) {
+    if (metadata.files?.[kind]?.deleted_at) {
+      results[kind] = 'already_deleted';
+      continue;
+    }
+    try {
+      await env.PUBLISHING_BUCKET.delete(key);
+      results[kind] = 'deleted';
+      if (metadata.files?.[kind]) {
+        metadata.files[kind].deleted_at = new Date().toISOString();
+        metadata.files[kind].deleted_key = key;
+      }
+    } catch (error) {
+      failed = kind;
+      results[kind] = 'failed';
+      cleanup.error = String(error?.message || error).slice(0, 200);
+      break;
+    }
+    await writeMetadata(env, channel, packageId, metadata);
+  }
+
+  if (failed) {
+    cleanup.status = 'failed';
+    await writeMetadata(env, channel, packageId, metadata);
+    return json(
+      {
+        ok: false,
+        error: 'cleanup_failed',
+        channel,
+        package_id: packageId,
+        cleanup_status: 'failed',
+        cleanup_pending: true,
+        cleanup_complete: false,
+        failed_kind: failed,
+        results,
+        attempts: cleanup.attempts,
+      },
+      502,
+    );
+  }
+
+  cleanup.status = 'complete';
+  cleanup.completed_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    cleanup_status: 'complete',
+    cleanup_pending: false,
+    cleanup_complete: true,
+    results,
+    attempts: cleanup.attempts,
+  });
+}
+
+/* ------------------------------------------------------------------ webhook */
+
+async function telegramWebhook(request, env, bodyBytes) {
+  // Telegram sends a secret token in this header when the webhook is
+  // registered with a secret_token. We never trust the body alone.
+  const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET;
+  if (!expectedSecret) {
+    throw new HttpError(503, 'webhook_secret_not_configured');
+  }
+  const provided = request.headers.get('x-telegram-bot-api-secret-token') || '';
+  if (!timingSafeEqual(provided, expectedSecret)) {
+    throw new HttpError(401, 'invalid_webhook_secret');
+  }
+
+  let update;
+  try {
+    update = JSON.parse(new TextDecoder().decode(bodyBytes));
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  // Only callback queries (inline button presses) are handled here.
+  const callback = update?.callback_query;
+  if (!callback || typeof callback.id !== 'string') {
+    // Acknowledge other update types without doing anything.
+    return json({ ok: true, ignored: true });
+  }
+
+  const chatId = String(callback.message?.chat?.id ?? '');
+  const messageId = callback.message?.message_id;
+  const data = String(callback.data || '');
+  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+  if (!expectedChatId || chatId !== expectedChatId) {
+    await answerCallback(env, callback.id, 'Unauthorised chat.');
+    return json({ ok: true, accepted: false, reason: 'wrong_chat' });
+  }
+
+  // callback_data format: confirm:<channel>:<package_id>
+  const parts = data.split(':');
+  if (parts.length !== 3 || parts[0] !== 'confirm') {
+    await answerCallback(env, callback.id, 'Unknown action.');
+    return json({ ok: true, accepted: false, reason: 'unknown_action' });
+  }
+  const channel = parts[1];
+  const packageId = parts[2];
+
+  let channelValid = false;
+  let packageValid = false;
+  try {
+    requireChannel(channel);
+    channelValid = true;
+    requirePackageId(packageId);
+    packageValid = true;
+  } catch {
+    channelValid = false;
+    packageValid = false;
+  }
+
+  if (!channelValid || !packageValid) {
+    await answerCallback(env, callback.id, 'Invalid package reference.');
+    return json({ ok: true, accepted: false, reason: 'invalid_reference' });
+  }
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    await answerCallback(env, callback.id, 'Package not found.');
+    return json({ ok: true, accepted: false, reason: 'package_not_found' });
+  }
+
+  // The owner must be the configured chat; verify the message id belongs to
+  // this package's delivery (replay/forgery protection).
+  const delivery = metadata.delivery || {};
+  const knownMessageIds = new Set();
+  for (const part of Object.values(delivery.parts || {})) {
+    if (part && Number.isInteger(part.message_id)) knownMessageIds.add(part.message_id);
+    if (Array.isArray(part?.message_ids)) {
+      for (const id of part.message_ids) if (Number.isInteger(id)) knownMessageIds.add(id);
+    }
+  }
+  if (!Number.isInteger(messageId) || !knownMessageIds.has(messageId)) {
+    await answerCallback(env, callback.id, 'Message mismatch.');
+    return json({ ok: true, accepted: false, reason: 'message_mismatch' });
+  }
+
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+  const cleanup = metadata.cleanup;
+  cleanup.processed_callbacks ??= [];
+
+  // Replay / idempotency: the same callback_query id must never be applied twice.
+  if (cleanup.processed_callbacks.includes(callback.id)) {
+    await answerCallback(env, callback.id, 'Already processed.');
+    return json({ ok: true, accepted: true, duplicate: true, channel, package_id: packageId });
+  }
+
+  // Confirm publication.
+  const now = new Date().toISOString();
+  cleanup.confirmed_at = cleanup.confirmed_at || now;
+  cleanup.confirmed_by = cleanup.confirmed_by || 'telegram_owner';
+  cleanup.confirmed_chat_id = chatId;
+  cleanup.confirmed_message_id = messageId;
+  cleanup.processed_callbacks.push(callback.id);
+  // Keep the list bounded.
+  if (cleanup.processed_callbacks.length > 1000) {
+    cleanup.processed_callbacks = cleanup.processed_callbacks.slice(-500);
+  }
+  await writeMetadata(env, channel, packageId, metadata);
+
+  await answerCallback(env, callback.id, 'Publication confirmed. Cleaning up temporary media...');
+
+  // Initiate cleanup immediately (best effort; scheduled retries handle failures).
+  try {
+    const cleanupRequest = new Request(request.url, { method: 'POST' });
+    // Reuse the internal cleanup logic by calling it directly.
+    const fakeUrl = new URL(request.url);
+    fakeUrl.pathname = `/v1/packages/${packageId}/cleanup`;
+    fakeUrl.search = `channel=${encodeURIComponent(channel)}&package_id=${encodeURIComponent(packageId)}`;
+    const internalRequest = new Request(fakeUrl.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+    });
+    // Direct call to the function (no auth needed internally).
+    await cleanupPackageInternal(env, channel, packageId, metadata);
+  } catch (error) {
+    // Cleanup failure is recorded; scheduled retries will handle it.
+  }
+
+  return json({
+    ok: true,
+    accepted: true,
+    channel,
+    package_id: packageId,
+    confirmed_at: cleanup.confirmed_at,
+    cleanup_status: cleanup.status,
+  });
+}
+
+async function answerCallback(env, callbackId, text) {
+  try {
+    const { token, apiBase } = telegramSettings(env);
+    await fetch(`${apiBase}/bot${token}/answerCallbackQuery`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ callback_query_id: callbackId, text: String(text).slice(0, 200) }),
+    });
+  } catch {
+    // Best effort only.
+  }
+}
+
+// Internal cleanup helper used by the webhook and the scheduler.
+async function cleanupPackageInternal(env, channel, packageId, existingMetadata) {
+  const metadata = existingMetadata || (await readMetadata(env, channel, packageId));
+  if (!metadata) return;
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+  const cleanup = metadata.cleanup;
+  if (cleanup.status === 'complete') return;
+  if (!cleanup.confirmed_at) return;
+
+  cleanup.status = 'pending';
+  cleanup.attempts = (cleanup.attempts || 0) + 1;
+  cleanup.last_attempt_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  const targets = [];
+  if (metadata.files?.video?.key && !metadata.files.video.deleted_at) targets.push(['video', metadata.files.video.key]);
+  if (metadata.files?.thumbnail?.key && !metadata.files.thumbnail.deleted_at) targets.push(['thumbnail', metadata.files.thumbnail.key]);
+
+  let failed = null;
+  for (const [kind, key] of targets) {
+    try {
+      await env.PUBLISHING_BUCKET.delete(key);
+      if (metadata.files?.[kind]) {
+        metadata.files[kind].deleted_at = new Date().toISOString();
+      }
+    } catch (error) {
+      failed = kind;
+      cleanup.error = String(error?.message || error).slice(0, 200);
+      break;
+    }
+    await writeMetadata(env, channel, packageId, metadata);
+  }
+
+  if (failed) {
+    cleanup.status = 'failed';
+  } else {
+    cleanup.status = 'complete';
+    cleanup.completed_at = new Date().toISOString();
+    cleanup.error = null;
+  }
+  await writeMetadata(env, channel, packageId, metadata);
+}
+
+/* ---------------------------------------------------------- multipart uploads */
+
+const MULTIPART_MIN_PART = 5 * 1024 * 1024;
+const MULTIPART_DEFAULT_PART = 32 * 1024 * 1024;
+
+function uploadState(metadata) {
+  metadata.uploads ??= {};
+  return metadata.uploads;
+}
+
+async function initMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  if (!KINDS[kind]) throw new HttpError(400, 'invalid_file_kind');
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+
+  let body = {};
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+
+  const uploads = uploadState(metadata);
+  const existing = uploads[kind];
+  if (existing && existing.status !== 'complete' && existing.uploadId) {
+    // Idempotent re-init: resume the in-flight upload.
+    return json({
+      ok: true,
+      duplicate: true,
+      upload_id: existing.uploadId,
+      key: existing.key,
+      part_size: existing.partSize,
+      parts: Object.values(existing.parts || {}),
+      channel,
+      package_id: packageId,
+      kind,
+    });
+  }
+
+  const partSize = Math.max(
+    MULTIPART_MIN_PART,
+    intEnv(body.part_size, MULTIPART_DEFAULT_PART),
+  );
+  const filename = safeFilename(
+    body.filename || (kind === 'video' ? 'video.mp4' : 'thumbnail.png'),
+    kind === 'video' ? 'video.mp4' : 'thumbnail.png',
+  );
+  if (kind === 'video' && !filename.toLowerCase().endsWith('.mp4')) {
+    throw new HttpError(400, 'invalid_video_filename');
+  }
+  if (kind === 'thumbnail' && !/\.(png|jpe?g|webp)$/i.test(filename)) {
+    throw new HttpError(400, 'invalid_thumbnail_filename');
+  }
+  const key = fileKey(channel, packageId, kind, filename);
+  const contentType = (body.content_type || '').trim() || KINDS[kind].contentTypes[0];
+
+  const r2Upload = await env.PUBLISHING_BUCKET.createMultipartUpload(key, {
+    httpMetadata: { contentType },
+    customMetadata: { channel, package_id: packageId, kind, original_filename: filename },
+  });
+
+  uploads[kind] = {
+    uploadId: r2Upload.uploadId,
+    key,
+    filename,
+    contentType,
+    partSize,
+    parts: {},
+    status: 'in_progress',
+    created_at: new Date().toISOString(),
+    total_bytes: body.total_bytes ?? null,
+    final_sha256: body.sha256 ?? null,
+  };
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    created: true,
+    upload_id: r2Upload.uploadId,
+    key,
+    part_size: partSize,
+    parts: [],
+    channel,
+    package_id: packageId,
+    kind,
+  }, 201);
+}
+
+async function uploadMultipartPart(request, env, bodyBytes, channel, packageId, kind, partNumber) {
+  if (!KINDS[kind]) throw new HttpError(400, 'invalid_file_kind');
+  const url = new URL(request.url);
+  const uploadId = url.searchParams.get('upload_id');
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+  if (!Number.isInteger(partNumber) || partNumber < 1) throw new HttpError(400, 'invalid_part_number');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  if (state.status === 'complete') throw new HttpError(409, 'upload_already_complete');
+
+  const maxBytes = intEnv(env.MAX_UPLOAD_BYTES, 100 * 1024 * 1024);
+  if (bodyBytes.byteLength === 0) throw new HttpError(400, 'empty_part');
+  if (bodyBytes.byteLength > maxBytes) throw new HttpError(413, 'part_too_large', { max_bytes: maxBytes });
+
+  const declared = (request.headers.get('x-shadow-sha256') || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(declared)) throw new HttpError(400, 'missing_checksum');
+  const actual = await sha256Hex(bodyBytes);
+  if (!timingSafeEqual(actual, declared)) throw new HttpError(422, 'checksum_mismatch');
+
+  // Idempotent part re-upload: if already recorded with same checksum, skip.
+  const existingPart = state.parts?.[String(partNumber)];
+  if (existingPart && existingPart.sha256 === actual) {
+    return json({
+      ok: true,
+      duplicate: true,
+      channel,
+      package_id: packageId,
+      kind,
+      part_number: partNumber,
+      etag: existingPart.etag,
+      bytes: existingPart.bytes,
+      sha256: actual,
+    });
+  }
+
+  const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, uploadId);
+  const part = await r2Upload.uploadPart(partNumber, bodyBytes);
+  const etag = part?.etag;
+  if (!etag) throw new HttpError(502, 'r2_part_failed');
+
+  state.parts ??= {};
+  state.parts[String(partNumber)] = {
+    partNumber,
+    etag,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+    uploaded_at: new Date().toISOString(),
+  };
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    kind,
+    part_number: partNumber,
+    etag,
+    bytes: bodyBytes.byteLength,
+    sha256: actual,
+  });
+}
+
+async function listMultipartParts(env, channel, packageId, kind, uploadId) {
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const state = (metadata.uploads || {})[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  return json({
+    ok: true,
+    upload_id: uploadId,
+    key: state.key,
+    parts: Object.values(state.parts || {}),
+    part_size: state.partSize,
+    status: state.status,
+  });
+}
+
+async function completeMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  let body;
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+
+  const uploadId = body.upload_id;
+  const parts = Array.isArray(body.parts) ? body.parts : [];
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+  if (parts.length === 0) throw new HttpError(400, 'missing_parts');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) throw new HttpError(409, 'unknown_upload');
+  if (state.status === 'complete') {
+    return json({ ok: true, duplicate: true, channel, package_id: packageId, kind, status: 'complete' });
+  }
+
+  // Build the parts list from server-recorded state to avoid trusting the client.
+  const recorded = state.parts || {};
+  const r2Parts = [];
+  let totalBytes = 0;
+  for (const p of parts) {
+    const pn = Number(p.partNumber);
+    const rec = recorded[String(pn)];
+    if (!rec) throw new HttpError(409, 'unknown_part');
+    if (p.etag && p.etag !== rec.etag) throw new HttpError(409, 'etag_mismatch');
+    r2Parts.push({ partNumber: pn, etag: rec.etag });
+    totalBytes += rec.bytes;
+  }
+  // Ensure all recorded parts are included.
+  const recordedNums = Object.keys(recorded).map(Number).sort((a, b) => a - b);
+  if (r2Parts.length !== recordedNums.length) {
+    throw new HttpError(400, 'incomplete_part_set');
+  }
+
+  const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, uploadId);
+  await r2Upload.complete(r2Parts);
+
+  const finalSha = body.final_sha256 || state.final_sha256 || null;
+  metadata.files[kind] = {
+    key: state.key,
+    filename: state.filename,
+    bytes: totalBytes,
+    sha256: finalSha,
+    content_type: state.contentType,
+    uploaded_at: new Date().toISOString(),
+    multipart: true,
+  };
+  state.status = 'complete';
+  state.completed_at = new Date().toISOString();
+  delete uploads[kind];
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    kind,
+    filename: state.filename,
+    bytes: totalBytes,
+    sha256: finalSha,
+    status: 'complete',
+  });
+}
+
+async function abortMultipartUpload(request, env, bodyBytes, channel, packageId, kind) {
+  let body;
+  try { body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {}; }
+  catch { throw new HttpError(400, 'invalid_json'); }
+  const uploadId = body.upload_id;
+  if (!uploadId) throw new HttpError(400, 'missing_upload_id');
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(404, 'package_not_found');
+  const uploads = uploadState(metadata);
+  const state = uploads[kind];
+  if (!state || state.uploadId !== uploadId) {
+    // Nothing to abort locally; still try R2.
+  }
+  try {
+    const r2Upload = env.PUBLISHING_BUCKET.resumeMultipartUpload(
+      state?.key || fileKey(channel, packageId, kind, 'placeholder'),
+      uploadId,
+    );
+    await r2Upload.abort();
+  } catch {
+    // Best effort.
+  }
+  if (state) delete uploads[kind];
+  await writeMetadata(env, channel, packageId, metadata);
+  return json({ ok: true, channel, package_id: packageId, kind, aborted: true });
+}
+
+/* ---------------------------------------------------------------- scheduled */
+
+async function scheduledHandler(event, env, ctx) {
+  // Enumerate all package metadata objects in R2.
+  let cursor;
+  const metadataKeys = [];
+  do {
+    const listed = await env.PUBLISHING_BUCKET.list({
+      prefix: 'packages/',
+      cursor,
+      limit: 1000,
+    });
+    for (const obj of listed.objects || []) {
+      if (obj.key.endsWith('/metadata.json')) metadataKeys.push(obj.key);
+    }
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+
+  for (const key of metadataKeys) {
+    // key: packages/<channel>/<package>/metadata.json
+    const parts = key.split('/');
+    if (parts.length < 4) continue;
+    const channel = parts[1];
+    const packageId = parts[2];
+    let metadata;
+    try {
+      metadata = await readMetadata(env, channel, packageId);
+    } catch {
+      continue;
+    }
+    if (!metadata) continue;
+    metadata.cleanup ??= {
+      status: 'none',
+      attempts: 0,
+      error: null,
+      completed_at: null,
+      last_attempt_at: null,
+      last_warning_at: null,
+      warning_level: null,
+      confirmed_at: null,
+      confirmed_by: null,
+      confirmed_chat_id: null,
+      confirmed_message_id: null,
+      processed_callbacks: [],
+    };
+    const cleanup = metadata.cleanup;
+    const createdAt = new Date(metadata.created_at).getTime();
+    const ageDays = Math.floor((Date.now() - createdAt) / (24 * 3600 * 1000));
+    const confirmed = Boolean(cleanup.confirmed_at);
+
+    // Retry failed/pending cleanups for confirmed packages.
+    if (confirmed && cleanup.status !== 'complete') {
+      try {
+        await cleanupPackageInternal(env, channel, packageId, metadata);
+      } catch {
+        // recorded inside
+      }
+      // reload
+      try {
+        metadata = await readMetadata(env, channel, packageId);
+      } catch {
+        continue;
+      }
+    }
+
+    // Abort abandoned multipart uploads (older than 1 day).
+    const uploads = metadata.uploads || {};
+    for (const [kind, state] of Object.entries(uploads)) {
+      if (!state || state.status === 'complete') continue;
+      const created = new Date(state.created_at || 0).getTime();
+      if (Date.now() - created < 24 * 3600 * 1000) continue;
+      try {
+        if (state.uploadId && state.key) {
+          const r2 = env.PUBLISHING_BUCKET.resumeMultipartUpload(state.key, state.uploadId);
+          await r2.abort();
+        }
+      } catch { /* best effort */ }
+      delete uploads[kind];
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+
+    if (confirmed) continue;
+
+    // Retention warnings for unconfirmed packages.
+    const lastWarning = cleanup.last_warning_at ? new Date(cleanup.last_warning_at).getTime() : 0;
+    const oneDay = 24 * 3600 * 1000;
+    // 7-day notice
+    if (ageDays >= 7 && ageDays < 30 && cleanup.warning_level !== 'day7' && (!lastWarning || Date.now() - lastWarning > 6 * oneDay)) {
+      await sendRetentionWarning(env, metadata, 'day7', ageDays);
+      cleanup.warning_level = 'day7';
+      cleanup.last_warning_at = new Date().toISOString();
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+    // 30-day warning
+    if (ageDays >= 30 && cleanup.warning_level !== 'day30' && (!lastWarning || Date.now() - lastWarning > 6 * oneDay)) {
+      await sendRetentionWarning(env, metadata, 'day30', ageDays);
+      cleanup.warning_level = 'day30';
+      cleanup.last_warning_at = new Date().toISOString();
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+  }
+}
+
+async function sendRetentionWarning(env, metadata, level, ageDays) {
+  try {
+    const { token, apiBase } = telegramSettings(env);
+    const chatId = env.TELEGRAM_CHAT_ID;
+    const title = metadata?.metadata?.title || metadata.package_id;
+    const channel = metadata?.channel?.slug || 'unknown';
+    const text =
+      level === 'day7'
+        ? `Shadow Files retention notice: package ${metadata.package_id} (${channel}) has been in temporary R2 storage for ${ageDays} days. It still needs manual publication or an explicit retain/delete decision.`
+        : `Shadow Files WARNING: package ${metadata.package_id} (${channel}) has been in temporary R2 storage for ${ageDays} days without publication confirmation. No automatic deletion will occur; confirm publication or choose to retain/delete.`;
+    await fetch(`${apiBase}/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
+/* ------------------------------------------------------------------ router */
+
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (request.method === 'GET' && path === '/health') {
+    return health(env);
+  }
+  if (request.method === 'GET' && path === '/') {
+    return json({ ok: true, service: SERVICE, mode: 'manual' });
+  }
+  // A single, explicit refusal: this Worker can never publish to YouTube.
+  if (path.startsWith('/v1/publish')) {
+    return fail(403, 'autonomous_publishing_disabled', {
+      mode: 'manual',
+      detail:
+        'YouTube publication is manual. This Worker only stores packages and ' +
+        'hands them to Telegram.',
+    });
+  }
+
+  const download = path.match(/^\/v1\/packages\/([^/]+)\/files\/(video|thumbnail)$/);
+  if (request.method === 'GET' && download) {
+    return downloadFile(request, env);
+  }
+
+  if (!env.PUBLISHING_BUCKET) {
+    return fail(503, 'bucket_not_bound');
+  }
+
+  const bodyBytes =
+    request.method === 'GET' || request.method === 'HEAD'
+      ? new Uint8Array(0)
+      : new Uint8Array(await request.arrayBuffer());
+
+  // Telegram inbound webhook is authenticated by its secret token, not by
+  // the platform HMAC signature.
+  if (request.method === 'POST' && path === '/v1/telegram/webhook') {
+    return telegramWebhook(request, env, bodyBytes);
+  }
+
+  await authenticate(request, env, bodyBytes);
+
+  if (request.method === 'POST' && path === '/v1/packages') {
+    return createPackage(request, env, bodyBytes);
+  }
+  if (request.method === 'GET' && path === '/v1/packages') {
+    return getPackage(request, env);
+  }
+  if (request.method === 'PUT' && path.endsWith('/files/video')) {
+    return uploadFile(request, env, bodyBytes);
+  }
+  if (request.method === 'PUT' && path.endsWith('/files/thumbnail')) {
+    return uploadFile(request, env, bodyBytes);
+  }
+  if (request.method === 'POST' && path.endsWith('/deliver')) {
+    return deliverPackage(request, env, bodyBytes);
+  }
+  if (request.method === 'POST' && path.endsWith('/cleanup')) {
+    return cleanupPackage(request, env, bodyBytes);
+  }
+
+  // Multipart upload routes.
+  const initMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/init$/);
+  if (request.method === 'POST' && initMatch) {
+    const packageId = requirePackageId(initMatch[1]);
+    const kind = initMatch[2];
+    const channel = requireChannel(new URL(request.url).searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return initMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
+  }
+  const partMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/parts\/(\d+)$/);
+  if (request.method === 'PUT' && partMatch) {
+    const packageId = requirePackageId(partMatch[1]);
+    const kind = partMatch[2];
+    const partNumber = Number(partMatch[3]);
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel'));
+    return uploadMultipartPart(request, env, bodyBytes, channel, packageId, kind, partNumber);
+  }
+  const listMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)$/);
+  if (request.method === 'GET' && listMatch) {
+    const packageId = requirePackageId(listMatch[1]);
+    const kind = listMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel'));
+    const uploadId = url.searchParams.get('upload_id');
+    if (!uploadId) return fail(400, 'missing_upload_id');
+    return listMultipartParts(env, channel, packageId, kind, uploadId);
+  }
+  const completeMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/complete$/);
+  if (request.method === 'POST' && completeMatch) {
+    const packageId = requirePackageId(completeMatch[1]);
+    const kind = completeMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return completeMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
+  }
+  const abortMatch = path.match(/^\/v1\/packages\/([^/]+)\/uploads\/(video|thumbnail)\/abort$/);
+  if (request.method === 'POST' && abortMatch) {
+    const packageId = requirePackageId(abortMatch[1]);
+    const kind = abortMatch[2];
+    const url = new URL(request.url);
+    const channel = requireChannel(url.searchParams.get('channel') || (bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)).channel : null));
+    return abortMultipartUpload(request, env, bodyBytes, channel, packageId, kind);
+  }
+
+  return fail(404, 'not_found');
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await route(request, env);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return fail(error.status, error.code, error.extra);
+      }
+      // Never leak a stack, a URL or a token to the caller.
+      console.error('shadow-files-worker: unhandled error', {
+        name: error?.name,
+        message: String(error?.message || '').slice(0, 200),
+      });
+      return fail(500, 'internal_error');
+    }
+  },
+  async scheduled(event, env, ctx) {
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(scheduledHandler(event, env, ctx));
+    } else {
+      await scheduledHandler(event, env, ctx);
+    }
+  },
+};

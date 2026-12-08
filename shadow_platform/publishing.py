@@ -97,6 +97,7 @@ class PublicationService:
         description: str | None = None,
         tags: list[str] | None = None,
         scheduled_for: datetime | None = None,
+        thumbnail_path: str | None = None,
     ) -> Publication:
         """Create the one publication record for this channel and project."""
 
@@ -122,6 +123,7 @@ class PublicationService:
             "description": description or "",
             "tags": tags or [],
             "video_path": render["path"],
+            "thumbnail_path": thumbnail_path,
             "duration_seconds": render["duration_seconds"],
             "scheduled_for": scheduled_for.isoformat() if scheduled_for else None,
             "quality_report": report,
@@ -239,6 +241,17 @@ class PublicationService:
                 f"Publication must be approved before upload (status={publication.status})."
             )
 
+        # Manual publishing mode. This gate sits before any credential load,
+        # token refresh or network call, so a connected OAuth account can
+        # never reactivate autonomous uploads while the flag is off.
+        if not self._config.autonomous_publishing_enabled:
+            raise PublicationError(
+                "Autonomous YouTube publishing is disabled "
+                "(YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED=false). The production "
+                "is delivered to Telegram as a manual publishing package "
+                "instead; see docs/MANUAL_PUBLISHING.md."
+            )
+
         video_path = publication.payload.get("video_path")
         if not video_path:
             raise PublicationError("Publication payload has no video path.")
@@ -252,9 +265,11 @@ class PublicationService:
         credentials = YouTubeClient.load_credentials(self._config, slug_row["slug"])
         if credentials is None:
             raise PublicationError(
-                "This channel has no authorised YouTube credentials. Add "
+                "This channel has no authorised YouTube credentials. Run "
+                "`python -m shadow_platform connect youtube --channel "
+                f"{slug_row['slug']}` (see docs/YOUTUBE_OAUTH_SETUP.md) so "
                 f"{YouTubeClient.credential_path(self._config, slug_row['slug'])} "
-                "with client_id, client_secret and refresh_token, then retry."
+                "exists, then retry."
             )
 
         self._update(publication_id, status=UPLOADING)
