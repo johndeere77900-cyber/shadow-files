@@ -867,7 +867,10 @@ async function cleanupPackage(request, env, bodyBytes) {
     });
   }
 
-  if (!cleanup.confirmed_at && body.force !== true) {
+  // Deletion is only ever permitted after explicit owner confirmation.
+  // There is no force override: an unconfirmed package must never lose
+  // its media through this endpoint.
+  if (!cleanup.confirmed_at) {
     throw new HttpError(409, 'publication_not_confirmed');
   }
 
@@ -1328,10 +1331,6 @@ async function route(request, env) {
   }
   if (request.method === 'POST' && path.endsWith('/cleanup')) {
     return cleanupPackage(request, env, bodyBytes);
-  }
-  // Telegram inbound webhook: authenticated by secret token, not HMAC.
-  if (request.method === 'POST' && path === '/v1/telegram/webhook') {
-    return telegramWebhook(request, env, bodyBytes);
   }
 
   return fail(404, 'not_found');
