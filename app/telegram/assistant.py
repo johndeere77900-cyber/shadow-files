@@ -98,7 +98,7 @@ class TelegramAssistant:
         if not self._authorized(message):
             return self._single(message, "This chat is not authorized.")
 
-        return self._answer_with_ai(message, text)
+        return self._answer_with_ai(message, text, update_id=update_id)
 
     def _authorized(self, message: IncomingMessage) -> bool:
         if self.authorized_chat_id and message.chat_id != self.authorized_chat_id:
@@ -107,7 +107,13 @@ class TelegramAssistant:
             return False
         return True
 
-    def _answer_with_ai(self, message: IncomingMessage, text: str) -> AssistantResponse:
+    def _answer_with_ai(
+        self,
+        message: IncomingMessage,
+        text: str,
+        *,
+        update_id: int | None = None,
+    ) -> AssistantResponse:
         memory_key_chat = message.chat_id
         memory_key_user = message.user_id
         self.memory.add_user(memory_key_chat, memory_key_user, text, message.timestamp)
@@ -126,7 +132,7 @@ class TelegramAssistant:
         service_history = [{"role": t["role"], "content": t["content"]} for t in history_for_service]
 
         metadata = {
-            "update_id": None,
+            "update_id": update_id,
             "locale": None,
             "chat_id": message.chat_id,
         }

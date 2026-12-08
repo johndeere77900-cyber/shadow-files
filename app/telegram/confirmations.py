@@ -45,7 +45,7 @@ class PublishingConfirmationValidator:
             return ConfirmationResult(False, "invalid_reference", channel, package_id)
         if ":" in channel or ":" in package_id:
             # callback_data uses ':' separators; a malformed value is rejected.
-            pass
+            return ConfirmationResult(False, "invalid_reference", channel, package_id)
         if callback_id in self._processed:
             return ConfirmationResult(True, "already_processed", channel, package_id, duplicate=True)
         if known_message_ids is not None:

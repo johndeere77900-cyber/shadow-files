@@ -81,15 +81,23 @@ class AIChatSettings:
             return None
         try:
             timeout = float(os.getenv("SHADOW_AI_TIMEOUT_SECONDS", "30"))
-        except ValueError:
+        except (TypeError, ValueError):
             timeout = 30.0
+        def _env_int(name: str, default: int) -> int:
+            raw = os.getenv(name)
+            if raw is None or not str(raw).strip():
+                return default
+            try:
+                return int(str(raw).strip())
+            except (TypeError, ValueError):
+                return default
         return cls(
             endpoint=endpoint,
             secret=secret,
             timeout=timeout,
-            max_history_turns=int(os.getenv("SHADOW_AI_MAX_HISTORY_TURNS", "12")),
-            max_message_chars=int(os.getenv("SHADOW_AI_MAX_MESSAGE_CHARS", "4000")),
-            max_response_chars=int(os.getenv("SHADOW_AI_MAX_RESPONSE_CHARS", "12000")),
+            max_history_turns=_env_int("SHADOW_AI_MAX_HISTORY_TURNS", 12),
+            max_message_chars=_env_int("SHADOW_AI_MAX_MESSAGE_CHARS", 4000),
+            max_response_chars=_env_int("SHADOW_AI_MAX_RESPONSE_CHARS", 12000),
         )
 
 
@@ -212,7 +220,10 @@ class CloudflareAIChatClient:
                 raise AIServiceError("AI service rate limit exceeded.")
             raise AIServiceError(f"AI service returned HTTP {code}.")
         except urllib.error.URLError as exc:
-            raise AIServiceError(f"AI service unreachable: {exc.reason}")
+            reason = str(getattr(exc, "reason", exc))
+            if "timed out" in reason.lower() or "timeout" in reason.lower():
+                raise AIServiceError("AI service request timed out.")
+            raise AIServiceError(f"AI service unreachable: {reason}")
         except TimeoutError:
             raise AIServiceError("AI service request timed out.")
 
