@@ -222,6 +222,142 @@ class CloudflarePublishingClient:
             )
         return body
 
+    def init_multipart_upload(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        filename: str | None = None,
+        content_type: str | None = None,
+        total_bytes: int | None = None,
+        sha256: str | None = None,
+        part_size: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"channel": channel_slug}
+        if filename is not None:
+            payload["filename"] = filename
+        if content_type is not None:
+            payload["content_type"] = content_type
+        if total_bytes is not None:
+            payload["total_bytes"] = total_bytes
+        if sha256 is not None:
+            payload["sha256"] = sha256
+        if part_size is not None:
+            payload["part_size"] = part_size
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/uploads/{kind}/init"
+            f"?channel={urllib.parse.quote(channel_slug)}",
+            json_body=payload,
+        )
+        if status not in (200, 201):
+            raise CloudflareError(
+                f"Cloudflare refused multipart init (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def upload_multipart_part(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        part_number: int,
+        data: bytes,
+        upload_id: str,
+    ) -> dict[str, Any]:
+        digest = _sha256_hex(data)
+        status, body = self._request(
+            "PUT",
+            f"/v1/packages/{package_id}/uploads/{kind}/parts/{part_number}"
+            f"?channel={urllib.parse.quote(channel_slug)}"
+            f"&upload_id={urllib.parse.quote(upload_id)}",
+            body=data,
+            content_type="application/octet-stream",
+            extra_headers={"x-shadow-sha256": digest},
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused part {part_number} "
+                f"(HTTP {status}: {body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def list_multipart_parts(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        upload_id: str,
+    ) -> dict[str, Any]:
+        status, body = self._request(
+            "GET",
+            f"/v1/packages/{package_id}/uploads/{kind}"
+            f"?channel={urllib.parse.quote(channel_slug)}"
+            f"&upload_id={urllib.parse.quote(upload_id)}",
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused multipart list (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def complete_multipart_upload(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        upload_id: str,
+        parts: list[dict[str, Any]],
+        final_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "channel": channel_slug,
+            "upload_id": upload_id,
+            "parts": parts,
+        }
+        if final_sha256 is not None:
+            payload["final_sha256"] = final_sha256
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/uploads/{kind}/complete"
+            f"?channel={urllib.parse.quote(channel_slug)}",
+            json_body=payload,
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused multipart complete (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def abort_multipart_upload(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        upload_id: str,
+    ) -> dict[str, Any]:
+        payload = {"channel": channel_slug, "upload_id": upload_id}
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/uploads/{kind}/abort"
+            f"?channel={urllib.parse.quote(channel_slug)}",
+            json_body=payload,
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused multipart abort (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
     def _upload_multipart(
         self,
         *,
@@ -233,27 +369,19 @@ class CloudflarePublishingClient:
         total: int,
     ) -> dict[str, Any]:
         digest = self._sha256_file(file_path)
-        init_payload = {
-            "channel": channel_slug,
-            "filename": file_path.name,
-            "content_type": content_type,
-            "total_bytes": total,
-            "sha256": digest,
-            "part_size": self._PART_SIZE,
-        }
-        status, body = self._request(
-            "POST",
-            f"/v1/packages/{package_id}/uploads/{kind}/init?channel={urllib.parse.quote(channel_slug)}",
-            json_body=init_payload,
+        init_body = self.init_multipart_upload(
+            channel_slug=channel_slug,
+            package_id=package_id,
+            kind=kind,
+            filename=file_path.name,
+            content_type=content_type,
+            total_bytes=total,
+            sha256=digest,
+            part_size=self._PART_SIZE,
         )
-        if status not in (200, 201):
-            raise CloudflareError(
-                f"Cloudflare refused multipart init (HTTP {status}: "
-                f"{body.get('error', 'unknown error')})."
-            )
-        upload_id = body["upload_id"]
-        part_size = int(body.get("part_size") or self._PART_SIZE)
-        done = {int(p.get("partNumber")): p for p in (body.get("parts") or [])}
+        upload_id = init_body["upload_id"]
+        part_size = int(init_body.get("part_size") or self._PART_SIZE)
+        done = {int(p.get("partNumber")): p for p in (init_body.get("parts") or [])}
 
         parts_meta: list[dict[str, Any]] = []
         part_number = 1
@@ -279,19 +407,14 @@ class CloudflarePublishingClient:
                 etag = None
                 for _attempt in range(3):
                     try:
-                        st, resp = self._request(
-                            "PUT",
-                            f"/v1/packages/{package_id}/uploads/{kind}/parts/{part_number}"
-                            f"?channel={urllib.parse.quote(channel_slug)}&upload_id={urllib.parse.quote(upload_id)}",
-                            body=chunk,
-                            content_type="application/octet-stream",
-                            extra_headers={"x-shadow-sha256": chunk_digest},
+                        resp = self.upload_multipart_part(
+                            channel_slug=channel_slug,
+                            package_id=package_id,
+                            kind=kind,
+                            part_number=part_number,
+                            data=chunk,
+                            upload_id=upload_id,
                         )
-                        if st != 200:
-                            raise CloudflareError(
-                                f"Cloudflare refused part {part_number} "
-                                f"(HTTP {st}: {resp.get('error', 'unknown error')})."
-                            )
                         etag = resp["etag"]
                         break
                     except CloudflareError:
@@ -299,26 +422,20 @@ class CloudflarePublishingClient:
                             raise
                         time.sleep(1)
                 parts_meta.append({"partNumber": part_number, "etag": etag})
+                # Store digest for potential verification; not sent to Worker.
+                _ = chunk_digest
                 offset += len(chunk)
                 part_number += 1
 
-        complete_payload = {
-            "channel": channel_slug,
-            "upload_id": upload_id,
-            "parts": parts_meta,
-            "final_sha256": digest,
-        }
-        status, body = self._request(
-            "POST",
-            f"/v1/packages/{package_id}/uploads/{kind}/complete?channel={urllib.parse.quote(channel_slug)}",
-            json_body=complete_payload,
+        complete_body = self.complete_multipart_upload(
+            channel_slug=channel_slug,
+            package_id=package_id,
+            kind=kind,
+            upload_id=upload_id,
+            parts=parts_meta,
+            final_sha256=digest,
         )
-        if status != 200:
-            raise CloudflareError(
-                f"Cloudflare refused multipart complete (HTTP {status}: "
-                f"{body.get('error', 'unknown error')})."
-            )
-        return body
+        return complete_body
 
     def deliver(
         self, *, channel_slug: str, package_id: str, force: bool = False
