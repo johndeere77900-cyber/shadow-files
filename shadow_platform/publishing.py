@@ -252,9 +252,11 @@ class PublicationService:
         credentials = YouTubeClient.load_credentials(self._config, slug_row["slug"])
         if credentials is None:
             raise PublicationError(
-                "This channel has no authorised YouTube credentials. Add "
+                "This channel has no authorised YouTube credentials. Run "
+                "`python -m shadow_platform connect youtube --channel "
+                f"{slug_row['slug']}` (see docs/YOUTUBE_OAUTH_SETUP.md) so "
                 f"{YouTubeClient.credential_path(self._config, slug_row['slug'])} "
-                "with client_id, client_secret and refresh_token, then retry."
+                "exists, then retry."
             )
 
         self._update(publication_id, status=UPLOADING)

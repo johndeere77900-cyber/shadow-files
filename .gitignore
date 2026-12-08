@@ -61,3 +61,7 @@ secrets/
 credentials/
 token.json
 client_secret*.json
+
+# Local production demonstration workspaces / delivery artefacts
+.demo-*/
+artifacts/*.mp4
