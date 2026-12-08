@@ -1,20 +1,31 @@
 """
-Shadow Files Telegram runtime entry point.
+Shadow Files Telegram runtime entry point (LOCAL / DEVELOPMENT ADAPTER ONLY).
+
+This module is a long-polling adapter for local development and testing. It
+is NOT the production Telegram ingress. Production traffic is handled by the
+Cloudflare ``shadow-files`` Worker webhook at ``/v1/telegram/webhook``.
+
+Do not run this polling entry point alongside the production webhook: it
+would create a competing consumer and duplicate responses. It must not
+register or overwrite a Telegram webhook.
 
 This module starts the configured Telegram transport, authorizes
-incoming messages, and passes authorized commands into the existing
-Shadow Files command service.
+incoming messages, and passes authorized commands into the application
+command layer and the intelligent Telegram assistant.
 
 Telegram remains an interface layer. Business execution stays inside
-the application's controlled command pipeline.
+the application's controlled command pipeline, and publishing remains
+manual with explicit confirmation.
 """
 
 from app.application import build_command_service
+from app.telegram.assistant import TelegramAssistant
 from app.telegram.config import TelegramConfig
 from app.telegram.messages import OutgoingMessage
 from app.telegram.router import TelegramRouter
 from app.telegram.transport import TelegramBotTransport
 from shadow_core.authorization import Actor
+from shadow_platform.ai import CloudflareAIChatClient
 
 
 def _response_text(response) -> str:
@@ -49,6 +60,14 @@ def _response_text(response) -> str:
     return "\n".join(lines)
 
 
+def _build_assistant(config: TelegramConfig) -> TelegramAssistant:
+    return TelegramAssistant(
+        ai_client=CloudflareAIChatClient.from_env(),
+        authorized_chat_id=config.authorized_chat_id,
+        authorized_user_id=None,
+    )
+
+
 def main() -> None:
     """Start the Telegram interface."""
 
@@ -81,6 +100,7 @@ def main() -> None:
     )
 
     command_service = build_command_service()
+    assistant = _build_assistant(config)
 
     messages = transport.receive()
 
@@ -92,6 +112,15 @@ def main() -> None:
                 actor_id=route.actor.user_id,
                 role="operator",
             )
+
+            text = (route.message.text or "").strip()
+            lowered = text.lower()
+
+            if lowered.startswith("/start") or lowered.startswith("/help") or not text.startswith("/"):
+                response = assistant.handle_message(route.message)
+                for outgoing in response.messages:
+                    transport.send(outgoing)
+                continue
 
             response = command_service.execute(
                 actor=actor,

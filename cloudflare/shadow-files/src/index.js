@@ -947,6 +947,232 @@ async function cleanupPackage(request, env, bodyBytes) {
 
 /* ------------------------------------------------------------------ webhook */
 
+const UPDATE_DEDUP_BY_ENV = new WeakMap();
+
+function processedUpdates(env) {
+  let set = UPDATE_DEDUP_BY_ENV.get(env);
+  if (!set) {
+    set = new Set();
+    UPDATE_DEDUP_BY_ENV.set(env, set);
+  }
+  return set;
+}
+
+function aiServiceSecret(env) {
+  return (
+    env.SHADOW_AI_SERVICE_SECRET ||
+    env.SHADOW_CLOUDFLARE_AI_SECRET ||
+    env.SHADOW_AI_SECRET ||
+    env.AI_SERVICE_SECRET ||
+    env.SHADOW_WORKER_SECRET ||
+    ''
+  ).trim();
+}
+
+function aiServiceBase(env) {
+  return (
+    env.SHADOW_AI_SERVICE_URL ||
+    env.SHADOW_CLOUDFLARE_AI_URL ||
+    env.SHADOW_AI_URL ||
+    env.AI_SERVICE_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+async function callAiService(env, bodyObj) {
+  const secret = aiServiceSecret(env);
+  if (!secret) {
+    throw new HttpError(503, 'ai_service_not_configured');
+  }
+  const path = '/v1/ai/chat';
+  const bodyBytes = textBytes(JSON.stringify(bodyObj));
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const bodyHash = await sha256Hex(bodyBytes);
+  const canonical = ['POST', path, timestamp, bodyHash].join('\n');
+  const signature = await hmacHex(secret, canonical);
+  const headers = {
+    'content-type': 'application/json',
+    'x-shadow-timestamp': timestamp,
+    'x-shadow-signature': signature,
+  };
+
+  let response;
+  try {
+    if (env.AI_SERVICE && typeof env.AI_SERVICE.fetch === 'function') {
+      response = await env.AI_SERVICE.fetch(
+        new Request(`https://shadow-files-ai${path}`, {
+          method: 'POST',
+          headers,
+          body: bodyBytes,
+        }),
+      );
+    } else {
+      const base = aiServiceBase(env);
+      if (!base) {
+        throw new HttpError(503, 'ai_service_not_configured');
+      }
+      response = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers,
+        body: bodyBytes,
+      });
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, 'ai_service_unreachable');
+  }
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok || !payload || payload.ok !== true) {
+    const code =
+      response.status === 401 || response.status === 403
+        ? 'ai_service_unauthorized'
+        : response.status === 429
+          ? 'ai_service_rate_limited'
+          : 'ai_service_error';
+    throw new HttpError(502, code);
+  }
+
+  const answer = typeof payload.answer === 'string' ? payload.answer : '';
+  const sources = Array.isArray(payload.sources) ? payload.sources : [];
+  const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const requiresConfirmation = payload.requires_confirmation === true;
+  const conversationId =
+    typeof payload.conversation_id === 'string' && payload.conversation_id
+      ? payload.conversation_id
+      : bodyObj.conversation_id;
+
+  return { answer, sources, actions, requiresConfirmation, conversationId };
+}
+
+function formatAiAnswer(result) {
+  let answer = (result.answer || '').trim();
+  if (!answer) {
+    answer = 'I could not generate a useful answer. Please try again.';
+  }
+  if (Array.isArray(result.sources) && result.sources.length) {
+    const lines = ['', 'Sources:'];
+    for (const source of result.sources.slice(0, 10)) {
+      const label =
+        (source && (source.title || source.identifier || source.id)) || 'source';
+      const reference = source && source.reference ? ` (${source.reference})` : '';
+      lines.push(`- ${label}${reference}`);
+    }
+    answer = `${answer}\n${lines.join('\n')}`;
+  }
+  if (Array.isArray(result.actions) && result.actions.length) {
+    const lines = ['', 'Available actions (require confirmation):'];
+    for (const action of result.actions.slice(0, 10)) {
+      const name = action && action.name ? action.name : 'action';
+      const description = action && action.description ? action.description : '';
+      lines.push(`- ${name}: ${description}`);
+    }
+    answer = `${answer}\n${lines.join('\n')}`;
+  }
+  if (result.requiresConfirmation) {
+    answer = `${answer}\n\nConfirmation is required before any state change.`;
+  }
+  return answer;
+}
+
+async function handleAssistantMessage(env, message, updateId) {
+  const chatId = String(message?.chat?.id ?? '');
+  const userId = String(message?.from?.id ?? chatId);
+  const messageId = message?.message_id;
+  const text = typeof message?.text === 'string' ? message.text.trim() : '';
+  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+
+  if (!expectedChatId || chatId !== expectedChatId) {
+    return json({ ok: true, accepted: false, reason: 'wrong_chat' });
+  }
+
+  if (!text) {
+    const chunks = splitText('Please send a text message.');
+    for (const chunk of chunks) {
+      await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+    }
+    return json({ ok: true, accepted: true, handled: 'empty' });
+  }
+
+  const lowered = text.toLowerCase();
+  if (lowered.startsWith('/start')) {
+    const reply =
+      'Shadow Files assistant is ready.\n' +
+      'Ask me about packages, uploads, publishing status or documentation.\n' +
+      'Publishing remains manual and requires explicit confirmation.';
+    const chunks = splitText(reply);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const fields = { chat_id: chatId, text: chunks[i] };
+      if (i === 0 && Number.isInteger(messageId)) fields.reply_to_message_id = messageId;
+      await telegramCall(env, 'sendMessage', fields);
+    }
+    return json({ ok: true, accepted: true, handled: 'start' });
+  }
+  if (lowered.startsWith('/help')) {
+    const reply =
+      'Available commands:\n' +
+      '/start - start the assistant\n' +
+      '/help - show this help\n\n' +
+      'You can also send ordinary questions. I will answer using the ' +
+      'configured Shadow Files knowledge service. Sensitive data is ' +
+      'never stored in conversation memory.';
+    const chunks = splitText(reply);
+    for (const chunk of chunks) {
+      await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+    }
+    return json({ ok: true, accepted: true, handled: 'help' });
+  }
+
+  const conversationId = `telegram:${chatId}:${userId}`;
+  let result;
+  try {
+    result = await callAiService(env, {
+      conversation_id: conversationId,
+      message: text,
+      history: [],
+      metadata: {
+        update_id: updateId ?? null,
+        chat_id: chatId,
+      },
+    });
+  } catch (error) {
+    const code = error instanceof HttpError ? error.code : 'ai_service_error';
+    const fallback =
+      code === 'ai_service_unreachable' || code === 'ai_service_error'
+        ? 'I could not reach the AI service right now. Please try again later.'
+        : code === 'ai_service_rate_limited'
+          ? 'The AI service is busy. Please try again shortly.'
+          : code === 'ai_service_unauthorized'
+            ? 'The AI service is temporarily unavailable. Please contact the operator.'
+            : 'I could not reach the AI service right now. Please try again later.';
+    const chunks = splitText(fallback);
+    for (const chunk of chunks) {
+      await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+    }
+    throw error;
+  }
+
+  const answer = formatAiAnswer(result);
+  const chunks = splitText(answer);
+  for (let index = 0; index < chunks.length; index += 1) {
+    const fields = { chat_id: chatId, text: chunks[index] };
+    if (index === 0 && Number.isInteger(messageId)) {
+      fields.reply_to_message_id = messageId;
+    }
+    await telegramCall(env, 'sendMessage', fields);
+  }
+
+  return json({ ok: true, accepted: true, handled: 'assistant', conversation_id: conversationId });
+}
+
 async function telegramWebhook(request, env, bodyBytes) {
   // Telegram sends a secret token in this header when the webhook is
   // registered with a secret_token. We never trust the body alone.
@@ -966,132 +1192,147 @@ async function telegramWebhook(request, env, bodyBytes) {
     throw new HttpError(400, 'invalid_json');
   }
 
-  // Only callback queries (inline button presses) are handled here.
+  const seen = processedUpdates(env);
+  const updateId =
+    typeof update?.update_id === 'number' ? update.update_id : null;
+  if (updateId !== null && seen.has(updateId)) {
+    return json({ ok: true, duplicate: true });
+  }
+
   const callback = update?.callback_query;
-  if (!callback || typeof callback.id !== 'string') {
-    // Acknowledge other update types without doing anything.
+  if (callback && typeof callback.id === 'string') {
+    const chatId = String(callback.message?.chat?.id ?? '');
+    const messageId = callback.message?.message_id;
+    const data = String(callback.data || '');
+    const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+    if (!expectedChatId || chatId !== expectedChatId) {
+      await answerCallback(env, callback.id, 'Unauthorised chat.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: false, reason: 'wrong_chat' });
+    }
+
+    const parts = data.split(':');
+    if (parts.length !== 3 || parts[0] !== 'confirm') {
+      await answerCallback(env, callback.id, 'Unknown action.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: false, reason: 'unknown_action' });
+    }
+    const channel = parts[1];
+    const packageId = parts[2];
+
+    let channelValid = false;
+    let packageValid = false;
+    try {
+      requireChannel(channel);
+      channelValid = true;
+      requirePackageId(packageId);
+      packageValid = true;
+    } catch {
+      channelValid = false;
+      packageValid = false;
+    }
+
+    if (!channelValid || !packageValid) {
+      await answerCallback(env, callback.id, 'Invalid package reference.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: false, reason: 'invalid_reference' });
+    }
+
+    const metadata = await readMetadata(env, channel, packageId);
+    if (!metadata) {
+      await answerCallback(env, callback.id, 'Package not found.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: false, reason: 'package_not_found' });
+    }
+
+    const delivery = metadata.delivery || {};
+    const knownMessageIds = new Set();
+    for (const part of Object.values(delivery.parts || {})) {
+      if (part && Number.isInteger(part.message_id)) knownMessageIds.add(part.message_id);
+      if (Array.isArray(part?.message_ids)) {
+        for (const id of part.message_ids) if (Number.isInteger(id)) knownMessageIds.add(id);
+      }
+    }
+    if (!Number.isInteger(messageId) || !knownMessageIds.has(messageId)) {
+      await answerCallback(env, callback.id, 'Message mismatch.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: false, reason: 'message_mismatch' });
+    }
+
+    metadata.cleanup ??= {
+      status: 'none',
+      attempts: 0,
+      error: null,
+      completed_at: null,
+      last_attempt_at: null,
+      last_warning_at: null,
+      warning_level: null,
+      confirmed_at: null,
+      confirmed_by: null,
+      confirmed_chat_id: null,
+      confirmed_message_id: null,
+      processed_callbacks: [],
+    };
+    const cleanup = metadata.cleanup;
+    cleanup.processed_callbacks ??= [];
+
+    if (cleanup.processed_callbacks.includes(callback.id)) {
+      await answerCallback(env, callback.id, 'Already processed.');
+      if (updateId !== null) seen.add(updateId);
+      return json({ ok: true, accepted: true, duplicate: true, channel, package_id: packageId });
+    }
+
+    const now = new Date().toISOString();
+    cleanup.confirmed_at = cleanup.confirmed_at || now;
+    cleanup.confirmed_by = cleanup.confirmed_by || 'telegram_owner';
+    cleanup.confirmed_chat_id = chatId;
+    cleanup.confirmed_message_id = messageId;
+    cleanup.processed_callbacks.push(callback.id);
+    if (cleanup.processed_callbacks.length > 1000) {
+      cleanup.processed_callbacks = cleanup.processed_callbacks.slice(-500);
+    }
+    await writeMetadata(env, channel, packageId, metadata);
+
+    await answerCallback(env, callback.id, 'Publication confirmed. Cleaning up temporary media...');
+
+    try {
+      await cleanupPackageInternal(env, channel, packageId, metadata);
+    } catch (error) {
+      // Cleanup failure is recorded; scheduled retries will handle it.
+    }
+
+    if (updateId !== null) seen.add(updateId);
+    return json({
+      ok: true,
+      accepted: true,
+      channel,
+      package_id: packageId,
+      confirmed_at: cleanup.confirmed_at,
+      cleanup_status: cleanup.status,
+    });
+  }
+
+  // Ordinary messages and edited messages.
+  const message = update?.message || update?.edited_message;
+  if (!message || typeof message !== 'object') {
+    if (updateId !== null) seen.add(updateId);
     return json({ ok: true, ignored: true });
   }
 
-  const chatId = String(callback.message?.chat?.id ?? '');
-  const messageId = callback.message?.message_id;
-  const data = String(callback.data || '');
-  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
-  if (!expectedChatId || chatId !== expectedChatId) {
-    await answerCallback(env, callback.id, 'Unauthorised chat.');
-    return json({ ok: true, accepted: false, reason: 'wrong_chat' });
-  }
-
-  // callback_data format: confirm:<channel>:<package_id>
-  const parts = data.split(':');
-  if (parts.length !== 3 || parts[0] !== 'confirm') {
-    await answerCallback(env, callback.id, 'Unknown action.');
-    return json({ ok: true, accepted: false, reason: 'unknown_action' });
-  }
-  const channel = parts[1];
-  const packageId = parts[2];
-
-  let channelValid = false;
-  let packageValid = false;
+  let result;
   try {
-    requireChannel(channel);
-    channelValid = true;
-    requirePackageId(packageId);
-    packageValid = true;
-  } catch {
-    channelValid = false;
-    packageValid = false;
-  }
-
-  if (!channelValid || !packageValid) {
-    await answerCallback(env, callback.id, 'Invalid package reference.');
-    return json({ ok: true, accepted: false, reason: 'invalid_reference' });
-  }
-
-  const metadata = await readMetadata(env, channel, packageId);
-  if (!metadata) {
-    await answerCallback(env, callback.id, 'Package not found.');
-    return json({ ok: true, accepted: false, reason: 'package_not_found' });
-  }
-
-  // The owner must be the configured chat; verify the message id belongs to
-  // this package's delivery (replay/forgery protection).
-  const delivery = metadata.delivery || {};
-  const knownMessageIds = new Set();
-  for (const part of Object.values(delivery.parts || {})) {
-    if (part && Number.isInteger(part.message_id)) knownMessageIds.add(part.message_id);
-    if (Array.isArray(part?.message_ids)) {
-      for (const id of part.message_ids) if (Number.isInteger(id)) knownMessageIds.add(id);
-    }
-  }
-  if (!Number.isInteger(messageId) || !knownMessageIds.has(messageId)) {
-    await answerCallback(env, callback.id, 'Message mismatch.');
-    return json({ ok: true, accepted: false, reason: 'message_mismatch' });
-  }
-
-  metadata.cleanup ??= {
-    status: 'none',
-    attempts: 0,
-    error: null,
-    completed_at: null,
-    last_attempt_at: null,
-    last_warning_at: null,
-    warning_level: null,
-    confirmed_at: null,
-    confirmed_by: null,
-    confirmed_chat_id: null,
-    confirmed_message_id: null,
-    processed_callbacks: [],
-  };
-  const cleanup = metadata.cleanup;
-  cleanup.processed_callbacks ??= [];
-
-  // Replay / idempotency: the same callback_query id must never be applied twice.
-  if (cleanup.processed_callbacks.includes(callback.id)) {
-    await answerCallback(env, callback.id, 'Already processed.');
-    return json({ ok: true, accepted: true, duplicate: true, channel, package_id: packageId });
-  }
-
-  // Confirm publication.
-  const now = new Date().toISOString();
-  cleanup.confirmed_at = cleanup.confirmed_at || now;
-  cleanup.confirmed_by = cleanup.confirmed_by || 'telegram_owner';
-  cleanup.confirmed_chat_id = chatId;
-  cleanup.confirmed_message_id = messageId;
-  cleanup.processed_callbacks.push(callback.id);
-  // Keep the list bounded.
-  if (cleanup.processed_callbacks.length > 1000) {
-    cleanup.processed_callbacks = cleanup.processed_callbacks.slice(-500);
-  }
-  await writeMetadata(env, channel, packageId, metadata);
-
-  await answerCallback(env, callback.id, 'Publication confirmed. Cleaning up temporary media...');
-
-  // Initiate cleanup immediately (best effort; scheduled retries handle failures).
-  try {
-    const cleanupRequest = new Request(request.url, { method: 'POST' });
-    // Reuse the internal cleanup logic by calling it directly.
-    const fakeUrl = new URL(request.url);
-    fakeUrl.pathname = `/v1/packages/${packageId}/cleanup`;
-    fakeUrl.search = `channel=${encodeURIComponent(channel)}&package_id=${encodeURIComponent(packageId)}`;
-    const internalRequest = new Request(fakeUrl.toString(), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-    });
-    // Direct call to the function (no auth needed internally).
-    await cleanupPackageInternal(env, channel, packageId, metadata);
+    result = await handleAssistantMessage(env, message, updateId);
   } catch (error) {
-    // Cleanup failure is recorded; scheduled retries will handle it.
+    // Release the dedup key so a retry can process the update again.
+    if (updateId !== null) seen.delete(updateId);
+    if (error instanceof HttpError) {
+      return fail(error.status, error.code, error.extra);
+    }
+    return fail(500, 'assistant_failed');
   }
 
-  return json({
-    ok: true,
-    accepted: true,
-    channel,
-    package_id: packageId,
-    confirmed_at: cleanup.confirmed_at,
-    cleanup_status: cleanup.status,
-  });
+  if (updateId !== null) seen.add(updateId);
+  return result;
 }
 
 async function answerCallback(env, callbackId, text) {
@@ -1575,19 +1816,20 @@ async function route(request, env) {
     return downloadFile(request, env);
   }
 
-  if (!env.PUBLISHING_BUCKET) {
-    return fail(503, 'bucket_not_bound');
-  }
-
   const bodyBytes =
     request.method === 'GET' || request.method === 'HEAD'
       ? new Uint8Array(0)
       : new Uint8Array(await request.arrayBuffer());
 
   // Telegram inbound webhook is authenticated by its secret token, not by
-  // the platform HMAC signature.
+  // the platform HMAC signature. It is handled before the R2 bucket check so
+  // that assistant-only updates do not require a bucket binding.
   if (request.method === 'POST' && path === '/v1/telegram/webhook') {
     return telegramWebhook(request, env, bodyBytes);
+  }
+
+  if (!env.PUBLISHING_BUCKET) {
+    return fail(503, 'bucket_not_bound');
   }
 
   await authenticate(request, env, bodyBytes);
