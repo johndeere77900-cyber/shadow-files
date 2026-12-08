@@ -15,8 +15,10 @@ here as well.
 | Path | Purpose |
 | --- | --- |
 | `src/index.js` | the Worker: routing, HMAC auth, R2 storage, signed links, Telegram handoff |
-| `test/worker.test.mjs` | 13 runtime tests against an in-memory R2 and a Telegram stub (`node --test`) |
+| `test/worker.test.mjs` | 17 runtime tests against an in-memory R2 and a Telegram stub (`node --test`) |
 | `scripts/workerd_smoke.py` | end-to-end smoke test in real workerd (via `wrangler dev --local`) with a fake Bot API |
+| `scripts/multipart_upload_integration.py` | 112 MiB multipart upload integration in real workerd with local R2 (lower-level API) |
+| `scripts/upload_file_integration.py` | 112 MiB multipart upload integration exercising the public `upload_file()` method |
 | `wrangler.jsonc` | Worker name, compatibility date, R2 binding `PUBLISHING_BUCKET` → `shadow-files-publishing` |
 
 ## Bindings and configuration
@@ -50,7 +52,12 @@ sent as `x-shadow-timestamp` and `x-shadow-signature`. A timestamp more than
 | --- | --- | --- |
 | `GET` | `/health` | unauthenticated health: mode, bucket binding, Telegram configured (no secrets) |
 | `POST` | `/v1/packages` | create/refresh a package record; idempotent per `(channel, package_id)` |
-| `PUT` | `/v1/packages/{id}/files/{video\|thumbnail}?channel=…&filename=…` | upload one file with `x-shadow-sha256` |
+| `PUT` | `/v1/packages/{id}/files/{video\|thumbnail}?channel=…&filename=…` | upload one file with `x-shadow-sha256` (simple PUT, default ceiling 100 MiB) |
+| `POST` | `/v1/packages/{id}/uploads/{video\|thumbnail}/init?channel=…` | initiate or resume a multipart upload (idempotent) |
+| `PUT` | `/v1/packages/{id}/uploads/{video\|thumbnail}/parts/{n}?channel=…&upload_id=…` | upload one 32 MiB part with `x-shadow-sha256` (idempotent retry) |
+| `GET` | `/v1/packages/{id}/uploads/{video\|thumbnail}?channel=…&upload_id=…` | list accepted parts for resume |
+| `POST` | `/v1/packages/{id}/uploads/{video\|thumbnail}/complete?channel=…` | complete a multipart upload |
+| `POST` | `/v1/packages/{id}/uploads/{video\|thumbnail}/abort?channel=…` | abort a multipart upload |
 | `POST` | `/v1/packages/{id}/deliver?channel=…` | deliver the package to Telegram |
 | `GET` | `/v1/packages?channel=…&package_id=…` | delivery status, confirmed message ids and signed links |
 | `GET` | `/v1/packages/{id}/files/{kind}?channel=…&expires=…&sig=…` | signed, expiring download |
@@ -88,8 +95,10 @@ original filename is preserved in object metadata and in the download's
 
 ```bash
 npm install
-npm test                       # 13 Worker tests (node --test)
+npm test                       # 17 Worker tests (node --test)
 python3 scripts/workerd_smoke.py   # real workerd + local R2 + fake Bot API
+python3 scripts/multipart_upload_integration.py   # 112 MiB multipart (lower-level API)
+python3 scripts/upload_file_integration.py        # 112 MiB via public upload_file()
 npx wrangler dev --local       # interactive workerd session
 ```
 
@@ -97,6 +106,10 @@ npx wrangler dev --local       # interactive workerd session
 needs a `.dev.vars` file (git-ignored) with `SHADOW_WORKER_SECRET`,
 `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` and, to use a local double,
 `TELEGRAM_API_BASE`.
+
+The multipart integration scripts run entirely against local workerd and the
+local R2 binding; they do not touch production Cloudflare, R2, Telegram or
+YouTube and do not establish a production deployment.
 
 ## Deployment
 
@@ -116,9 +129,13 @@ changed by the deploy; the Worker is bound to the bucket through
 ## Limitations
 
 - No YouTube publication, by design. `/v1/publish` is a hard refusal.
-- Uploads are single `PUT` requests held in Worker memory; the ceiling is
-  `MAX_UPLOAD_BYTES` (100 MiB default) because Workers have ~128 MiB of memory.
-  Multipart/R2 streaming uploads are not implemented.
+- Simple uploads are single `PUT` requests held in Worker memory; the ceiling
+  is `MAX_UPLOAD_BYTES` (100 MiB default) because Workers have ~128 MiB of
+  memory.
+- Files above the client's 50 MiB threshold use R2 multipart uploads with
+  32 MiB parts, initiated/resumed through the Worker and completed with
+  server-recorded part metadata. Abandoned uploads are aborted by the hourly
+  scheduler after 24 hours.
 - Delivery state lives in the R2 metadata object, not in D1: there is no query
   across packages, only per-package reads. The platform database remains the
   source of truth for the lifecycle.

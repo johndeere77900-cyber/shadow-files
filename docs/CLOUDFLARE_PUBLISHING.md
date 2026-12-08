@@ -36,7 +36,8 @@ token: the Worker holds `TELEGRAM_TOKEN`/`TELEGRAM_CHAT_ID`. The existing
    sets `PACKAGE_READY`.
 3. `ManualPublishingService.deliver` (Cloudflare mode):
    `POST /v1/packages` (idempotent), then `PUT …/files/video` and
-   `PUT …/files/thumbnail` only when the stored digest differs, then
+   `PUT …/files/thumbnail` (simple PUT for files up to 50 MiB, R2 multipart
+   with 32 MiB parts above that) only when the stored digest differs, then
    `POST /v1/packages/{id}/deliver`.
 4. The Worker stores the objects, sends the video as a document (or signed
    links when it exceeds the Telegram limit), the thumbnail as photo and
@@ -79,8 +80,9 @@ read, downloaded or delivered through the other channel slug; the Worker answers
 
 | Check | Result |
 | --- | --- |
-| Worker unit suite (`node --test`) | 13 tests OK: auth/replay, checksums, size/type limits, signed links and expiry, cross-channel rejection, duplicate delivery, partial-failure retry, oversized fallback, `/v1/publish` refusal, no token leakage |
+| Worker unit suite (`node --test`) | 17 tests OK: auth/replay, checksums, size/type limits, signed links and expiry, cross-channel rejection, duplicate delivery, partial-failure retry, oversized fallback, `/v1/publish` refusal, no token leakage, multipart init/part/complete/abort/resume, idempotent parts |
 | Real workerd smoke (`scripts/workerd_smoke.py`, `wrangler dev --local`, real local R2 binding) | 9/9 checks: health, package create, upload+status, delivery with 4 Telegram calls, signed download byte-identical, expired/tampered links `403`, duplicate delivery sends 0, channel isolation, no token/secret in responses or Worker log |
+| Multipart integration (`scripts/multipart_upload_integration.py` + `scripts/upload_file_integration.py`, `wrangler dev --local`, real local R2) | 112 MiB payload, 4 parts of 32/32/32/16 MiB: interrupt after 2 parts, resume and reuse accepted parts, idempotent part retry, completion, SHA-256 match, package/channel isolation; `upload_file()` exercised directly (13/13 checks) |
 | Platform client suite (`tests/test_platform_cloudflare_publishing.py`) | 10 tests OK against a local Worker-contract server: lifecycle mapping, retry without re-upload, Worker failure, unreachable blocker, both channels isolated, `mark_published` does not touch the publication |
 | Manual-publishing regression | 12 tests OK (direct Telegram path unchanged) |
 | Full suite | 573 tests OK |
@@ -117,9 +119,11 @@ changed by this work. The R2 binding is `PUBLISHING_BUCKET` →
   performed** in this environment: both require credentials that are not
   present. The evidence above comes from real workerd with a local R2 and a
   fake Bot API double.
-- Uploads are single `PUT`s bounded by Worker memory (`MAX_UPLOAD_BYTES`,
-  100 MiB default). Very large masters need the signed-link path (R2 object
-  still stored by the same upload) or a chunked upload that is not implemented.
+- Simple uploads are single `PUT`s bounded by Worker memory
+  (`MAX_UPLOAD_BYTES`, 100 MiB default). Files above the client's 50 MiB
+  threshold use R2 multipart uploads with 32 MiB parts, initiated and resumed
+  through the Worker; abandoned uploads are aborted by the hourly scheduler
+  after 24 hours. The 100 MiB default ceiling applies to the simple path.
 - Delivery state is stored per package in R2; there is no cross-package query
   surface (the platform database remains the index).
 - No inbound webhook or queue: the platform reads status synchronously after
