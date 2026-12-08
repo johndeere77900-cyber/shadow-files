@@ -118,6 +118,16 @@ class PublishingPackage:
     error: str | None
     created_at: datetime
     updated_at: datetime
+    retention_deadline: datetime | None = None
+    cleanup_status: str = "none"
+    cleanup_error: str | None = None
+    cleanup_attempts: int = 0
+    last_cleanup_at: datetime | None = None
+    last_warning_at: datetime | None = None
+    warning_level: str | None = None
+    published_confirmed_at: datetime | None = None
+    confirmed_by: str | None = None
+    confirmation_message_id: int | None = None
 
     @property
     def video_filename(self) -> str:
@@ -196,6 +206,26 @@ class PublishingPackage:
             "error": self.error,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
+            "retention_deadline": (
+                self.retention_deadline.isoformat() if self.retention_deadline else None
+            ),
+            "cleanup_status": self.cleanup_status,
+            "cleanup_error": self.cleanup_error,
+            "cleanup_attempts": self.cleanup_attempts,
+            "last_cleanup_at": (
+                self.last_cleanup_at.isoformat() if self.last_cleanup_at else None
+            ),
+            "last_warning_at": (
+                self.last_warning_at.isoformat() if self.last_warning_at else None
+            ),
+            "warning_level": self.warning_level,
+            "published_confirmed_at": (
+                self.published_confirmed_at.isoformat()
+                if self.published_confirmed_at
+                else None
+            ),
+            "confirmed_by": self.confirmed_by,
+            "confirmation_message_id": self.confirmation_message_id,
         }
 
     def telegram_text(self) -> str:
@@ -262,6 +292,15 @@ class PublishingPackage:
             ]
         )
         return "\n".join(lines)
+
+
+def _col(row: Any, name: str) -> Any:
+    try:
+        if name in row.keys():
+            return row[name]
+    except Exception:  # noqa: BLE001 - defensive
+        return None
+    return None
 
 
 def _publish_time_label(value: datetime | None) -> str:
@@ -394,6 +433,7 @@ class ManualPublishingService:
 
         now = utcnow()
         package_id = str(uuid4())
+        retention_deadline = now + timedelta(days=7)
         record = {
             "package_id": package_id,
             "channel_id": scope.channel_id,
@@ -431,6 +471,7 @@ class ManualPublishingService:
             "thumbnail_sha256": _sha256(thumbnail_path) if thumbnail_path else None,
             "created_at": iso(now),
             "updated_at": iso(now),
+            "retention_deadline": iso(retention_deadline),
         }
 
         columns = ", ".join(record)
@@ -803,10 +844,13 @@ class ManualPublishingService:
         """Record that a human published the video. Never implies upload."""
 
         package = self.get(scope, package_id)
+        now = utcnow()
         self._set(
             package_id,
             status=MANUALLY_PUBLISHED,
-            manual_published_at=utcnow(),
+            manual_published_at=now,
+            published_confirmed_at=now,
+            confirmed_by=actor,
             youtube_url=youtube_url,
         )
         self.audit.record(
@@ -822,6 +866,437 @@ class ManualPublishingService:
             },
         )
         return self.get(scope, package_id)
+
+    # -- YouTube URL registration -------------------------------------
+
+    _YOUTUBE_ID_RE = None
+
+    @staticmethod
+    def _extract_video_id(url: str) -> str | None:
+        import re
+        import urllib.parse
+
+        value = (url or "").strip()
+        if not value:
+            return None
+        # Accept a bare 11-character id as a convenience.
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+            return value
+        try:
+            parsed = urllib.parse.urlparse(value)
+        except ValueError:
+            return None
+        host = (parsed.hostname or "").lower()
+        if "youtube.com" in host or "youtube-nocookie.com" in host:
+            if parsed.path.startswith("/watch"):
+                query = urllib.parse.parse_qs(parsed.query)
+                candidate = (query.get("v") or [None])[0]
+            elif parsed.path.startswith("/shorts/") or parsed.path.startswith("/embed/"):
+                candidate = parsed.path.split("/")[-1]
+            else:
+                candidate = None
+        elif host in {"youtu.be", "www.youtu.be"}:
+            candidate = parsed.path.lstrip("/").split("/")[0]
+        else:
+            candidate = None
+        if candidate and re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
+            return candidate
+        return None
+
+    def register_youtube_url(
+        self,
+        scope: ChannelScope,
+        package_id: str,
+        *,
+        actor: str,
+        youtube_url: str,
+        note: str = "",
+        correct: bool = False,
+    ) -> dict[str, Any]:
+        """Register a manually published YouTube URL against a package.
+
+        The URL is validated, the video id is extracted and duplicate
+        registrations are rejected. A correction keeps an audit record of
+        the previous value.
+        """
+
+        package = self.get(scope, package_id)
+        video_id = self._extract_video_id(youtube_url)
+        if video_id is None:
+            raise PublicationError(f"Invalid YouTube URL or video id: {youtube_url!r}")
+
+        # Reject duplicates unless this is an explicit correction of the
+        # same package.
+        existing_rows = self._connection.execute(
+            "SELECT * FROM youtube_url_registrations WHERE channel_id = ? AND video_id = ?",
+            (scope.channel_id, video_id),
+        ).fetchall()
+        for row in existing_rows:
+            if row["package_id"] != package_id:
+                raise PublicationError(
+                    f"YouTube video {video_id} is already registered to "
+                    f"package {row['package_id']} in this channel."
+                )
+
+        # Correction audit: find the previous registration for this package.
+        previous = self._connection.execute(
+            "SELECT * FROM youtube_url_registrations WHERE channel_id = ? "
+            "AND package_id = ? ORDER BY registered_at DESC LIMIT 1",
+            (scope.channel_id, package_id),
+        ).fetchone()
+        corrected_from = previous["registration_id"] if (correct and previous) else None
+
+        registration_id = str(uuid4())
+        now = utcnow()
+        self._connection.execute(
+            """INSERT INTO youtube_url_registrations
+            (registration_id, channel_id, package_id, youtube_url, video_id,
+             registered_by, registered_at, corrected_from, verification_status,
+             audit_note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (
+                registration_id,
+                scope.channel_id,
+                package_id,
+                youtube_url,
+                video_id,
+                actor,
+                iso(now),
+                corrected_from,
+                note,
+            ),
+        )
+        self._connection.commit()
+
+        # Keep the package's youtube_url in sync (last registration wins).
+        self._set(package_id, youtube_url=youtube_url)
+
+        self.audit.record(
+            actor=actor,
+            action="package.register_youtube_url",
+            target=package_id,
+            channel_id=scope.channel_id,
+            detail={
+                "registration_id": registration_id,
+                "video_id": video_id,
+                "corrected_from": corrected_from,
+                "note": note,
+            },
+        )
+
+        return {
+            "registration_id": registration_id,
+            "package_id": package_id,
+            "video_id": video_id,
+            "youtube_url": youtube_url,
+            "corrected_from": corrected_from,
+            "verification_status": "pending",
+        }
+
+    def verify_youtube_registration(
+        self,
+        scope: ChannelScope,
+        registration_id: str,
+        *,
+        client: Any = None,
+    ) -> dict[str, Any]:
+        """Verify a registered video through the YouTube Data API when possible."""
+
+        row = self._connection.execute(
+            "SELECT * FROM youtube_url_registrations "
+            "WHERE registration_id = ? AND channel_id = ?",
+            (registration_id, scope.channel_id),
+        ).fetchone()
+        if row is None:
+            raise PublicationError(f"Registration '{registration_id}' not found.")
+
+        status = "unverified"
+        error = None
+        if client is None:
+            from shadow_platform.youtube import YouTubeClient
+
+            creds = YouTubeClient.load_credentials(
+                self._config, self._channel_slug(scope.channel_id)
+            )
+            if creds is not None:
+                client = YouTubeClient(self._config, creds)
+
+        if client is not None:
+            try:
+                result = client.video_details(row["video_id"])
+                status = "verified" if result else "not_found"
+            except Exception as exc:  # noqa: BLE001 - record, do not crash
+                status = "error"
+                error = str(exc)
+        else:
+            status = "skipped_no_credentials"
+
+        now = utcnow()
+        self._connection.execute(
+            "UPDATE youtube_url_registrations SET verification_status = ?, "
+            "verified_at = ?, verification_error = ? WHERE registration_id = ?",
+            (status, iso(now) if status in {"verified", "not_found"} else None, error, registration_id),
+        )
+        self._connection.commit()
+        return {
+            "registration_id": registration_id,
+            "video_id": row["video_id"],
+            "verification_status": status,
+            "error": error,
+        }
+
+    def _channel_slug(self, channel_id: str) -> str:
+        row = self._connection.execute(
+            "SELECT slug FROM channels WHERE channel_id = ?", (channel_id,)
+        ).fetchone()
+        return row["slug"] if row else ""
+
+    # -- YouTube monitoring -------------------------------------------
+
+    def record_performance_snapshot(
+        self,
+        scope: ChannelScope,
+        *,
+        video_id: str,
+        package_id: str | None = None,
+        client: Any = None,
+        source: str = "youtube_data_api",
+    ) -> dict[str, Any]:
+        """Record a timestamped, read-only performance snapshot."""
+
+        if client is None:
+            from shadow_platform.youtube import YouTubeClient
+
+            creds = YouTubeClient.load_credentials(
+                self._config, self._channel_slug(scope.channel_id)
+            )
+            if creds is not None:
+                client = YouTubeClient(self._config, creds)
+
+        metrics: dict[str, Any] = {}
+        if client is not None:
+            try:
+                details = client.video_details(video_id)
+                if details:
+                    metrics = {
+                        "snippet": details.get("snippet", {}),
+                        "statistics": details.get("statistics", {}),
+                        "status": details.get("status", {}),
+                    }
+            except Exception as exc:  # noqa: BLE001 - record failure, don't crash
+                metrics = {"error": str(exc)}
+
+        snapshot_id = str(uuid4())
+        now = utcnow()
+        self._connection.execute(
+            """INSERT INTO youtube_performance_snapshots
+            (snapshot_id, channel_id, video_id, package_id, collected_at, source, metrics)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                snapshot_id,
+                scope.channel_id,
+                video_id,
+                package_id,
+                iso(now),
+                source,
+                json.dumps(metrics, sort_keys=True),
+            ),
+        )
+        self._connection.commit()
+        return {
+            "snapshot_id": snapshot_id,
+            "video_id": video_id,
+            "collected_at": iso(now),
+            "source": source,
+            "metrics": metrics,
+        }
+
+    def performance_history(
+        self, scope: ChannelScope, video_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            "SELECT * FROM youtube_performance_snapshots "
+            "WHERE channel_id = ? AND video_id = ? "
+            "ORDER BY collected_at DESC LIMIT ?",
+            (scope.channel_id, video_id, limit),
+        ).fetchall()
+        result = []
+        for row in rows:
+            result.append(
+                {
+                    "snapshot_id": row["snapshot_id"],
+                    "collected_at": row["collected_at"],
+                    "source": row["source"],
+                    "metrics": json.loads(row["metrics"] or "{}"),
+                }
+            )
+        return result
+
+    def learning_recommendations(
+        self, scope: ChannelScope, *, min_snapshots: int = 2
+    ) -> list[dict[str, Any]]:
+        """Produce evidence-based recommendations from recorded snapshots.
+
+        Recommendations are derived only from recorded metrics; hypotheses
+        are labelled as such.
+        """
+
+        rows = self._connection.execute(
+            "SELECT video_id, COUNT(*) AS n FROM youtube_performance_snapshots "
+            "WHERE channel_id = ? GROUP BY video_id",
+            (scope.channel_id,),
+        ).fetchall()
+        recommendations = []
+        for row in rows:
+            if int(row["n"]) < min_snapshots:
+                continue
+            video_id = row["video_id"]
+            history = self.performance_history(scope, video_id, limit=10)
+            views = []
+            for snap in history:
+                stats = (snap["metrics"] or {}).get("statistics") or {}
+                try:
+                    views.append(int(stats.get("viewCount", 0)))
+                except (TypeError, ValueError):
+                    pass
+            if len(views) >= 2:
+                trend = "increasing" if views[0] > views[-1] else "flat_or_declining"
+                evidence = {
+                    "video_id": video_id,
+                    "snapshots": len(views),
+                    "latest_views": views[0],
+                    "earliest_views": views[-1],
+                }
+                recommendation = (
+                    f"Video {video_id}: views trend is {trend} across "
+                    f"{len(views)} snapshots (evidence). Hypothesis: refine "
+                    "thumbnail/title for underperforming videos; verify with "
+                    "the next monitoring cycle before changing production."
+                )
+                rec_id = str(uuid4())
+                now = utcnow()
+                self._connection.execute(
+                    """INSERT INTO learning_recommendations
+                    (recommendation_id, channel_id, created_at, evidence, recommendation)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        rec_id,
+                        scope.channel_id,
+                        iso(now),
+                        json.dumps(evidence, sort_keys=True),
+                        recommendation,
+                    ),
+                )
+                self._connection.commit()
+                recommendations.append(
+                    {
+                        "recommendation_id": rec_id,
+                        "video_id": video_id,
+                        "evidence": evidence,
+                        "recommendation": recommendation,
+                    }
+                )
+        return recommendations
+
+    # -- Cloudflare cleanup / confirmation sync -----------------------
+
+    def cleanup_via_cloud(
+        self, scope: ChannelScope, package_id: str, *, force: bool = False
+    ) -> PublishingPackage:
+        package = self.get(scope, package_id)
+        if self.cloud is None:
+            raise PublicationError("Cloudflare is not configured.")
+        try:
+            result = self.cloud.cleanup(
+                channel_slug=package.channel_slug,
+                package_id=package_id,
+                force=force,
+            )
+        except CloudflareError as exc:
+            self._set(
+                package_id,
+                cleanup_status="failed",
+                cleanup_error=str(exc),
+                cleanup_attempts=package.cleanup_attempts + 1,
+            )
+            return self.get(scope, package_id)
+
+        new_status = "complete" if result.get("cleanup_complete") else "pending"
+        if result.get("cleanup_status"):
+            new_status = result["cleanup_status"]
+        self._set(
+            package_id,
+            cleanup_status=new_status,
+            cleanup_error=result.get("cleanup_error"),
+            cleanup_attempts=result.get("attempts", package.cleanup_attempts),
+            last_cleanup_at=utcnow(),
+        )
+        if new_status == "complete" and package.status != MANUALLY_PUBLISHED:
+            pass
+        return self.get(scope, package_id)
+
+    def sync_confirmation_from_cloud(
+        self, scope: ChannelScope, package_id: str
+    ) -> PublishingPackage:
+        package = self.get(scope, package_id)
+        if self.cloud is None:
+            return package
+        try:
+            result = self.cloud.status(
+                channel_slug=package.channel_slug, package_id=package_id
+            )
+        except CloudflareError:
+            return package
+        if result.confirmed_at:
+            if package.published_confirmed_at is None:
+                confirmed = datetime.fromisoformat(result.confirmed_at)
+                self._set(
+                    package_id,
+                    published_confirmed_at=confirmed,
+                    confirmed_by=result.confirmed_by or "telegram_owner",
+                )
+                if package.status in {TELEGRAM_DELIVERED, MANUAL_PUBLICATION_PENDING}:
+                    self._set(
+                        package_id,
+                        status=MANUALLY_PUBLISHED,
+                        manual_published_at=confirmed,
+                    )
+            # sync cleanup fields
+            self._set(
+                package_id,
+                cleanup_status=result.cleanup_status or package.cleanup_status,
+                cleanup_error=result.cleanup_error,
+            )
+        return self.get(scope, package_id)
+
+    def status_view(self, scope: ChannelScope, package_id: str) -> dict[str, Any]:
+        package = self.get(scope, package_id)
+        now = utcnow()
+        age_days = (now - package.created_at).days
+        return {
+            "package_id": package.package_id,
+            "channel": package.channel_slug,
+            "status": package.status,
+            "package_age_days": age_days,
+            "media_bytes": (package.video_bytes or 0) + (package.thumbnail_bytes or 0),
+            "retention_deadline": (
+                package.retention_deadline.isoformat()
+                if package.retention_deadline
+                else None
+            ),
+            "last_warning_at": (
+                package.last_warning_at.isoformat() if package.last_warning_at else None
+            ),
+            "warning_level": package.warning_level,
+            "cleanup_status": package.cleanup_status,
+            "cleanup_error": package.cleanup_error,
+            "cleanup_attempts": package.cleanup_attempts,
+            "pending_action": (
+                "confirm_publication"
+                if package.status in {TELEGRAM_DELIVERED, MANUAL_PUBLICATION_PENDING}
+                else None
+            ),
+        }
 
     # -- reads ---------------------------------------------------------
 
@@ -1036,4 +1511,30 @@ def _row_to_package(row: sqlite3.Row) -> PublishingPackage:
         error=row["error"],
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
+        retention_deadline=(
+            datetime.fromisoformat(row["retention_deadline"])
+            if _col(row, "retention_deadline")
+            else None
+        ),
+        cleanup_status=_col(row, "cleanup_status") or "none",
+        cleanup_error=_col(row, "cleanup_error"),
+        cleanup_attempts=int(_col(row, "cleanup_attempts") or 0),
+        last_cleanup_at=(
+            datetime.fromisoformat(_col(row, "last_cleanup_at"))
+            if _col(row, "last_cleanup_at")
+            else None
+        ),
+        last_warning_at=(
+            datetime.fromisoformat(_col(row, "last_warning_at"))
+            if _col(row, "last_warning_at")
+            else None
+        ),
+        warning_level=_col(row, "warning_level"),
+        published_confirmed_at=(
+            datetime.fromisoformat(_col(row, "published_confirmed_at"))
+            if _col(row, "published_confirmed_at")
+            else None
+        ),
+        confirmed_by=_col(row, "confirmed_by"),
+        confirmation_message_id=_col(row, "confirmation_message_id"),
     )

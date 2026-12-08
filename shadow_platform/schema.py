@@ -411,6 +411,82 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON publishing_packages(status);
         """,
     ),
+    (
+        6,
+        """
+        -- R2 media lifecycle, Telegram confirmation and YouTube registration.
+        ALTER TABLE publishing_packages ADD COLUMN retention_deadline TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_status TEXT NOT NULL DEFAULT 'none';
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_error TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE publishing_packages ADD COLUMN last_cleanup_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN last_warning_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN warning_level TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN published_confirmed_at TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN confirmed_by TEXT;
+        ALTER TABLE publishing_packages ADD COLUMN confirmation_message_id INTEGER;
+
+        CREATE TABLE IF NOT EXISTS r2_cleanup_state (
+            package_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            cleanup_status TEXT NOT NULL DEFAULT 'none',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            completed_at TEXT,
+            last_attempt_at TEXT,
+            FOREIGN KEY (package_id) REFERENCES publishing_packages(package_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS youtube_url_registrations (
+            registration_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            package_id TEXT NOT NULL,
+            youtube_url TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            registered_by TEXT NOT NULL,
+            registered_at TEXT NOT NULL,
+            corrected_from TEXT,
+            verification_status TEXT NOT NULL DEFAULT 'pending',
+            verified_at TEXT,
+            verification_error TEXT,
+            audit_note TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (package_id) REFERENCES publishing_packages(package_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_youtube_reg_channel
+            ON youtube_url_registrations(channel_id, registered_at);
+
+        CREATE TABLE IF NOT EXISTS youtube_performance_snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            package_id TEXT,
+            collected_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            metrics TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_youtube_snap_channel_video
+            ON youtube_performance_snapshots(channel_id, video_id, collected_at);
+
+        CREATE TABLE IF NOT EXISTS learning_recommendations (
+            recommendation_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            evidence TEXT NOT NULL DEFAULT '{}',
+            recommendation TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'proposed',
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE
+        );
+        """,
+    ),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

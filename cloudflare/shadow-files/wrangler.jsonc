@@ -23,6 +23,9 @@
       "bucket_name": "shadow-files-publishing"
     }
   ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
   "vars": {
     "TELEGRAM_API_BASE": "https://api.telegram.org",
     "MAX_UPLOAD_BYTES": "104857600",

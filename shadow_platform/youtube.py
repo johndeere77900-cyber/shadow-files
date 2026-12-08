@@ -539,6 +539,57 @@ class YouTubeClient:
         except (urllib.error.HTTPError, urllib.error.URLError):
             return False
 
+    # -- read-only video metadata -------------------------------------
+
+    def video_details(self, video_id: str) -> dict[str, Any] | None:
+        """Fetch public metadata/statistics for a single video (read-only)."""
+
+        token = self._authorise()
+        query = urllib.parse.urlencode(
+            {"part": "snippet,statistics,status", "id": video_id}
+        )
+        request = urllib.request.Request(
+            f"{VIDEOS_URL}?{query}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise PublicationError(
+                f"YouTube video lookup failed with HTTP {exc.code}"
+            ) from exc
+        items = data.get("items") or []
+        return items[0] if items else None
+
+    def channel_videos(self, *, max_results: int = 25) -> list[dict[str, Any]]:
+        """List the authorised channel's recent videos (read-only)."""
+
+        token = self._authorise()
+        query = urllib.parse.urlencode(
+            {
+                "part": "snippet,statistics",
+                "forMine": "true",
+                "type": "video",
+                "maxResults": max_results,
+                "order": "date",
+            }
+        )
+        request = urllib.request.Request(
+            f"https://www.googleapis.com/youtube/v3/search?{query}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise PublicationError(
+                f"YouTube channel video listing failed with HTTP {exc.code}"
+            ) from exc
+        return data.get("items") or []
+
     # -- analytics ----------------------------------------------------
 
     def _require_scope(self, scope: str, purpose: str) -> None:

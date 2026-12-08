@@ -23,8 +23,11 @@
  */
 
 const SERVICE = 'shadow-files-publishing';
-const WORKER_VERSION = '1.0.0';
+const WORKER_VERSION = '1.1.0';
 const AUTH_WINDOW_SECONDS = 300;
+const RETENTION_DAYS = 7;
+const WARNING_DAYS = 30;
+const CLEANUP_STATUSES = new Set(['none', 'pending', 'complete', 'failed']);
 
 const KINDS = {
   video: {
@@ -249,6 +252,7 @@ async function createPackage(request, env, bodyBytes) {
 
   const existing = await readMetadata(env, channelSlug, packageId);
   const now = new Date().toISOString();
+  const retentionDeadline = new Date(Date.now() + RETENTION_DAYS * 24 * 3600 * 1000).toISOString();
   const metadata = {
     package_id: packageId,
     channel: {
@@ -275,6 +279,21 @@ async function createPackage(request, env, bodyBytes) {
     },
     telegram_text: body.telegram_text,
     files: existing?.files ?? {},
+    retention_deadline: existing?.retention_deadline ?? retentionDeadline,
+    cleanup: existing?.cleanup ?? {
+      status: 'none',
+      attempts: 0,
+      error: null,
+      completed_at: null,
+      last_attempt_at: null,
+      last_warning_at: null,
+      warning_level: null,
+      confirmed_at: null,
+      confirmed_by: null,
+      confirmed_chat_id: null,
+      confirmed_message_id: null,
+      processed_callbacks: [],
+    },
     delivery: existing?.delivery ?? {
       status: 'PACKAGE_READY',
       attempts: 0,
@@ -317,6 +336,13 @@ async function getPackage(request, env) {
     throw new HttpError(404, 'package_not_found');
   }
   const links = await signedLinks(request, env, metadata);
+  const cleanup = metadata.cleanup || {};
+  const ageMs = Date.now() - new Date(metadata.created_at).getTime();
+  const ageDays = Math.floor(ageMs / (24 * 3600 * 1000));
+  const mediaBytes = Object.values(metadata.files || {}).reduce(
+    (sum, file) => sum + (Number(file?.bytes) || 0),
+    0,
+  );
   return json({
     ok: true,
     package_id: packageId,
@@ -334,6 +360,18 @@ async function getPackage(request, env) {
       }]),
     ),
     links,
+    retention_deadline: metadata.retention_deadline,
+    cleanup_status: cleanup.status || 'none',
+    cleanup_pending: cleanup.status === 'pending' || cleanup.status === 'failed',
+    cleanup_complete: cleanup.status === 'complete',
+    cleanup_error: cleanup.error || null,
+    cleanup_attempts: cleanup.attempts || 0,
+    last_warning_at: cleanup.last_warning_at || null,
+    warning_level: cleanup.warning_level || null,
+    confirmed_at: cleanup.confirmed_at || null,
+    confirmed_by: cleanup.confirmed_by || null,
+    package_age_days: ageDays,
+    media_bytes: mediaBytes,
   });
 }
 
@@ -718,14 +756,27 @@ async function deliverPackage(request, env, bodyBytes) {
     // 3. the metadata package itself
     if (!delivery.parts.metadata) {
       const ids = [];
-      for (const chunk of splitText(metadata.telegram_text)) {
-        ids.push(
-          await telegramCall(env, 'sendMessage', {
-            chat_id: chatId,
-            text: chunk,
-            disable_web_page_preview: 'true',
-          }),
-        );
+      const chunks = splitText(metadata.telegram_text);
+      const replyMarkup = JSON.stringify({
+        inline_keyboard: [
+          [
+            {
+              text: 'Confirm manual publication',
+              callback_data: `confirm:${channel}:${packageId}`,
+            },
+          ],
+        ],
+      });
+      for (let index = 0; index < chunks.length; index += 1) {
+        const fields = {
+          chat_id: chatId,
+          text: chunks[index],
+          disable_web_page_preview: 'true',
+        };
+        if (index === chunks.length - 1) {
+          fields.reply_markup = replyMarkup;
+        }
+        ids.push(await telegramCall(env, 'sendMessage', fields));
       }
       delivery.parts.metadata = { message_ids: ids };
       await writeMetadata(env, channel, packageId, metadata);
@@ -769,6 +820,453 @@ async function deliverPackage(request, env, bodyBytes) {
   });
 }
 
+/* ------------------------------------------------------------------ cleanup */
+
+async function cleanupPackage(request, env, bodyBytes) {
+  let body = {};
+  try {
+    body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  const url = new URL(request.url);
+  const channel = requireChannel(url.searchParams.get('channel') || body.channel);
+  const packageId = requirePackageId(url.searchParams.get('package_id') || body.package_id || url.pathname.split('/')[3]);
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    throw new HttpError(404, 'package_not_found');
+  }
+
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+
+  const cleanup = metadata.cleanup;
+  if (cleanup.status === 'complete') {
+    return json({
+      ok: true,
+      duplicate: true,
+      channel,
+      package_id: packageId,
+      cleanup_status: 'complete',
+      cleanup_complete: true,
+      attempts: cleanup.attempts || 0,
+    });
+  }
+
+  if (!cleanup.confirmed_at && body.force !== true) {
+    throw new HttpError(409, 'publication_not_confirmed');
+  }
+
+  cleanup.status = 'pending';
+  cleanup.attempts = (cleanup.attempts || 0) + 1;
+  cleanup.last_attempt_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  const targets = [];
+  if (metadata.files?.video?.key) targets.push(['video', metadata.files.video.key]);
+  if (metadata.files?.thumbnail?.key) targets.push(['thumbnail', metadata.files.thumbnail.key]);
+
+  const results = { video: null, thumbnail: null };
+  let failed = null;
+  for (const [kind, key] of targets) {
+    if (metadata.files?.[kind]?.deleted_at) {
+      results[kind] = 'already_deleted';
+      continue;
+    }
+    try {
+      await env.PUBLISHING_BUCKET.delete(key);
+      results[kind] = 'deleted';
+      if (metadata.files?.[kind]) {
+        metadata.files[kind].deleted_at = new Date().toISOString();
+        metadata.files[kind].deleted_key = key;
+      }
+    } catch (error) {
+      failed = kind;
+      results[kind] = 'failed';
+      cleanup.error = String(error?.message || error).slice(0, 200);
+      break;
+    }
+    await writeMetadata(env, channel, packageId, metadata);
+  }
+
+  if (failed) {
+    cleanup.status = 'failed';
+    await writeMetadata(env, channel, packageId, metadata);
+    return json(
+      {
+        ok: false,
+        error: 'cleanup_failed',
+        channel,
+        package_id: packageId,
+        cleanup_status: 'failed',
+        cleanup_pending: true,
+        cleanup_complete: false,
+        failed_kind: failed,
+        results,
+        attempts: cleanup.attempts,
+      },
+      502,
+    );
+  }
+
+  cleanup.status = 'complete';
+  cleanup.completed_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  return json({
+    ok: true,
+    channel,
+    package_id: packageId,
+    cleanup_status: 'complete',
+    cleanup_pending: false,
+    cleanup_complete: true,
+    results,
+    attempts: cleanup.attempts,
+  });
+}
+
+/* ------------------------------------------------------------------ webhook */
+
+async function telegramWebhook(request, env, bodyBytes) {
+  // Telegram sends a secret token in this header when the webhook is
+  // registered with a secret_token. We never trust the body alone.
+  const expectedSecret = env.TELEGRAM_WEBHOOK_SECRET;
+  if (!expectedSecret) {
+    throw new HttpError(503, 'webhook_secret_not_configured');
+  }
+  const provided = request.headers.get('x-telegram-bot-api-secret-token') || '';
+  if (!timingSafeEqual(provided, expectedSecret)) {
+    throw new HttpError(401, 'invalid_webhook_secret');
+  }
+
+  let update;
+  try {
+    update = JSON.parse(new TextDecoder().decode(bodyBytes));
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  // Only callback queries (inline button presses) are handled here.
+  const callback = update?.callback_query;
+  if (!callback || typeof callback.id !== 'string') {
+    // Acknowledge other update types without doing anything.
+    return json({ ok: true, ignored: true });
+  }
+
+  const chatId = String(callback.message?.chat?.id ?? '');
+  const messageId = callback.message?.message_id;
+  const data = String(callback.data || '');
+  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+  if (!expectedChatId || chatId !== expectedChatId) {
+    await answerCallback(env, callback.id, 'Unauthorised chat.');
+    return json({ ok: true, accepted: false, reason: 'wrong_chat' });
+  }
+
+  // callback_data format: confirm:<channel>:<package_id>
+  const parts = data.split(':');
+  if (parts.length !== 3 || parts[0] !== 'confirm') {
+    await answerCallback(env, callback.id, 'Unknown action.');
+    return json({ ok: true, accepted: false, reason: 'unknown_action' });
+  }
+  const channel = parts[1];
+  const packageId = parts[2];
+
+  let channelValid = false;
+  let packageValid = false;
+  try {
+    requireChannel(channel);
+    channelValid = true;
+    requirePackageId(packageId);
+    packageValid = true;
+  } catch {
+    channelValid = false;
+    packageValid = false;
+  }
+
+  if (!channelValid || !packageValid) {
+    await answerCallback(env, callback.id, 'Invalid package reference.');
+    return json({ ok: true, accepted: false, reason: 'invalid_reference' });
+  }
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) {
+    await answerCallback(env, callback.id, 'Package not found.');
+    return json({ ok: true, accepted: false, reason: 'package_not_found' });
+  }
+
+  // The owner must be the configured chat; verify the message id belongs to
+  // this package's delivery (replay/forgery protection).
+  const delivery = metadata.delivery || {};
+  const knownMessageIds = new Set();
+  for (const part of Object.values(delivery.parts || {})) {
+    if (part && Number.isInteger(part.message_id)) knownMessageIds.add(part.message_id);
+    if (Array.isArray(part?.message_ids)) {
+      for (const id of part.message_ids) if (Number.isInteger(id)) knownMessageIds.add(id);
+    }
+  }
+  if (!Number.isInteger(messageId) || !knownMessageIds.has(messageId)) {
+    await answerCallback(env, callback.id, 'Message mismatch.');
+    return json({ ok: true, accepted: false, reason: 'message_mismatch' });
+  }
+
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+  const cleanup = metadata.cleanup;
+  cleanup.processed_callbacks ??= [];
+
+  // Replay / idempotency: the same callback_query id must never be applied twice.
+  if (cleanup.processed_callbacks.includes(callback.id)) {
+    await answerCallback(env, callback.id, 'Already processed.');
+    return json({ ok: true, accepted: true, duplicate: true, channel, package_id: packageId });
+  }
+
+  // Confirm publication.
+  const now = new Date().toISOString();
+  cleanup.confirmed_at = cleanup.confirmed_at || now;
+  cleanup.confirmed_by = cleanup.confirmed_by || 'telegram_owner';
+  cleanup.confirmed_chat_id = chatId;
+  cleanup.confirmed_message_id = messageId;
+  cleanup.processed_callbacks.push(callback.id);
+  // Keep the list bounded.
+  if (cleanup.processed_callbacks.length > 1000) {
+    cleanup.processed_callbacks = cleanup.processed_callbacks.slice(-500);
+  }
+  await writeMetadata(env, channel, packageId, metadata);
+
+  await answerCallback(env, callback.id, 'Publication confirmed. Cleaning up temporary media...');
+
+  // Initiate cleanup immediately (best effort; scheduled retries handle failures).
+  try {
+    const cleanupRequest = new Request(request.url, { method: 'POST' });
+    // Reuse the internal cleanup logic by calling it directly.
+    const fakeUrl = new URL(request.url);
+    fakeUrl.pathname = `/v1/packages/${packageId}/cleanup`;
+    fakeUrl.search = `channel=${encodeURIComponent(channel)}&package_id=${encodeURIComponent(packageId)}`;
+    const internalRequest = new Request(fakeUrl.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+    });
+    // Direct call to the function (no auth needed internally).
+    await cleanupPackageInternal(env, channel, packageId, metadata);
+  } catch (error) {
+    // Cleanup failure is recorded; scheduled retries will handle it.
+  }
+
+  return json({
+    ok: true,
+    accepted: true,
+    channel,
+    package_id: packageId,
+    confirmed_at: cleanup.confirmed_at,
+    cleanup_status: cleanup.status,
+  });
+}
+
+async function answerCallback(env, callbackId, text) {
+  try {
+    const { token, apiBase } = telegramSettings(env);
+    await fetch(`${apiBase}/bot${token}/answerCallbackQuery`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ callback_query_id: callbackId, text: String(text).slice(0, 200) }),
+    });
+  } catch {
+    // Best effort only.
+  }
+}
+
+// Internal cleanup helper used by the webhook and the scheduler.
+async function cleanupPackageInternal(env, channel, packageId, existingMetadata) {
+  const metadata = existingMetadata || (await readMetadata(env, channel, packageId));
+  if (!metadata) return;
+  metadata.cleanup ??= {
+    status: 'none',
+    attempts: 0,
+    error: null,
+    completed_at: null,
+    last_attempt_at: null,
+    last_warning_at: null,
+    warning_level: null,
+    confirmed_at: null,
+    confirmed_by: null,
+    confirmed_chat_id: null,
+    confirmed_message_id: null,
+    processed_callbacks: [],
+  };
+  const cleanup = metadata.cleanup;
+  if (cleanup.status === 'complete') return;
+  if (!cleanup.confirmed_at) return;
+
+  cleanup.status = 'pending';
+  cleanup.attempts = (cleanup.attempts || 0) + 1;
+  cleanup.last_attempt_at = new Date().toISOString();
+  cleanup.error = null;
+  await writeMetadata(env, channel, packageId, metadata);
+
+  const targets = [];
+  if (metadata.files?.video?.key && !metadata.files.video.deleted_at) targets.push(['video', metadata.files.video.key]);
+  if (metadata.files?.thumbnail?.key && !metadata.files.thumbnail.deleted_at) targets.push(['thumbnail', metadata.files.thumbnail.key]);
+
+  let failed = null;
+  for (const [kind, key] of targets) {
+    try {
+      await env.PUBLISHING_BUCKET.delete(key);
+      if (metadata.files?.[kind]) {
+        metadata.files[kind].deleted_at = new Date().toISOString();
+      }
+    } catch (error) {
+      failed = kind;
+      cleanup.error = String(error?.message || error).slice(0, 200);
+      break;
+    }
+    await writeMetadata(env, channel, packageId, metadata);
+  }
+
+  if (failed) {
+    cleanup.status = 'failed';
+  } else {
+    cleanup.status = 'complete';
+    cleanup.completed_at = new Date().toISOString();
+    cleanup.error = null;
+  }
+  await writeMetadata(env, channel, packageId, metadata);
+}
+
+/* ---------------------------------------------------------------- scheduled */
+
+async function scheduledHandler(event, env, ctx) {
+  // Enumerate all package metadata objects in R2.
+  let cursor;
+  const metadataKeys = [];
+  do {
+    const listed = await env.PUBLISHING_BUCKET.list({
+      prefix: 'packages/',
+      cursor,
+      limit: 1000,
+    });
+    for (const obj of listed.objects || []) {
+      if (obj.key.endsWith('/metadata.json')) metadataKeys.push(obj.key);
+    }
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+
+  for (const key of metadataKeys) {
+    // key: packages/<channel>/<package>/metadata.json
+    const parts = key.split('/');
+    if (parts.length < 4) continue;
+    const channel = parts[1];
+    const packageId = parts[2];
+    let metadata;
+    try {
+      metadata = await readMetadata(env, channel, packageId);
+    } catch {
+      continue;
+    }
+    if (!metadata) continue;
+    metadata.cleanup ??= {
+      status: 'none',
+      attempts: 0,
+      error: null,
+      completed_at: null,
+      last_attempt_at: null,
+      last_warning_at: null,
+      warning_level: null,
+      confirmed_at: null,
+      confirmed_by: null,
+      confirmed_chat_id: null,
+      confirmed_message_id: null,
+      processed_callbacks: [],
+    };
+    const cleanup = metadata.cleanup;
+    const createdAt = new Date(metadata.created_at).getTime();
+    const ageDays = Math.floor((Date.now() - createdAt) / (24 * 3600 * 1000));
+    const confirmed = Boolean(cleanup.confirmed_at);
+
+    // Retry failed/pending cleanups for confirmed packages.
+    if (confirmed && cleanup.status !== 'complete') {
+      try {
+        await cleanupPackageInternal(env, channel, packageId, metadata);
+      } catch {
+        // recorded inside
+      }
+      // reload
+      try {
+        metadata = await readMetadata(env, channel, packageId);
+      } catch {
+        continue;
+      }
+    }
+
+    if (confirmed) continue;
+
+    // Retention warnings for unconfirmed packages.
+    const lastWarning = cleanup.last_warning_at ? new Date(cleanup.last_warning_at).getTime() : 0;
+    const oneDay = 24 * 3600 * 1000;
+    // 7-day notice
+    if (ageDays >= 7 && ageDays < 30 && cleanup.warning_level !== 'day7' && (!lastWarning || Date.now() - lastWarning > 6 * oneDay)) {
+      await sendRetentionWarning(env, metadata, 'day7', ageDays);
+      cleanup.warning_level = 'day7';
+      cleanup.last_warning_at = new Date().toISOString();
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+    // 30-day warning
+    if (ageDays >= 30 && cleanup.warning_level !== 'day30' && (!lastWarning || Date.now() - lastWarning > 6 * oneDay)) {
+      await sendRetentionWarning(env, metadata, 'day30', ageDays);
+      cleanup.warning_level = 'day30';
+      cleanup.last_warning_at = new Date().toISOString();
+      await writeMetadata(env, channel, packageId, metadata);
+    }
+  }
+}
+
+async function sendRetentionWarning(env, metadata, level, ageDays) {
+  try {
+    const { token, apiBase } = telegramSettings(env);
+    const chatId = env.TELEGRAM_CHAT_ID;
+    const title = metadata?.metadata?.title || metadata.package_id;
+    const channel = metadata?.channel?.slug || 'unknown';
+    const text =
+      level === 'day7'
+        ? `Shadow Files retention notice: package ${metadata.package_id} (${channel}) has been in temporary R2 storage for ${ageDays} days. It still needs manual publication or an explicit retain/delete decision.`
+        : `Shadow Files WARNING: package ${metadata.package_id} (${channel}) has been in temporary R2 storage for ${ageDays} days without publication confirmation. No automatic deletion will occur; confirm publication or choose to retain/delete.`;
+    await fetch(`${apiBase}/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
 /* ------------------------------------------------------------------ router */
 
 async function route(request, env) {
@@ -805,6 +1303,12 @@ async function route(request, env) {
       ? new Uint8Array(0)
       : new Uint8Array(await request.arrayBuffer());
 
+  // Telegram inbound webhook is authenticated by its secret token, not by
+  // the platform HMAC signature.
+  if (request.method === 'POST' && path === '/v1/telegram/webhook') {
+    return telegramWebhook(request, env, bodyBytes);
+  }
+
   await authenticate(request, env, bodyBytes);
 
   if (request.method === 'POST' && path === '/v1/packages') {
@@ -821,6 +1325,13 @@ async function route(request, env) {
   }
   if (request.method === 'POST' && path.endsWith('/deliver')) {
     return deliverPackage(request, env, bodyBytes);
+  }
+  if (request.method === 'POST' && path.endsWith('/cleanup')) {
+    return cleanupPackage(request, env, bodyBytes);
+  }
+  // Telegram inbound webhook: authenticated by secret token, not HMAC.
+  if (request.method === 'POST' && path === '/v1/telegram/webhook') {
+    return telegramWebhook(request, env, bodyBytes);
   }
 
   return fail(404, 'not_found');
@@ -840,6 +1351,13 @@ export default {
         message: String(error?.message || '').slice(0, 200),
       });
       return fail(500, 'internal_error');
+    }
+  },
+  async scheduled(event, env, ctx) {
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(scheduledHandler(event, env, ctx));
+    } else {
+      await scheduledHandler(event, env, ctx);
     }
   },
 };

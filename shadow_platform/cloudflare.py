@@ -86,6 +86,15 @@ class CloudflareResult:
     duplicate: bool = False
     delivered_at: str | None = None
     published_to_youtube: bool = False
+    cleanup_status: str | None = None
+    cleanup_error: str | None = None
+    cleanup_complete: bool = False
+    cleanup_pending: bool = False
+    confirmed_at: str | None = None
+    confirmed_by: str | None = None
+    retention_deadline: str | None = None
+    package_age_days: int | None = None
+    media_bytes: int | None = None
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -203,6 +212,22 @@ class CloudflarePublishingClient:
                 f"{body.get('error', 'unknown error')})."
             )
         return _result(body)
+
+    def cleanup(
+        self, *, channel_slug: str, package_id: str, force: bool = False
+    ) -> dict[str, Any]:
+        query = urllib.parse.urlencode({"channel": channel_slug, "package_id": package_id})
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/cleanup?{query}",
+            json_body={"force": force, "channel": channel_slug, "package_id": package_id},
+        )
+        if status not in (200, 202) and "cleanup_status" not in body:
+            raise CloudflareError(
+                f"Cloudflare cleanup failed (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
 
     # -- transport -----------------------------------------------------
 
@@ -333,4 +358,13 @@ def _result(body: dict[str, Any]) -> CloudflareResult:
         duplicate=bool(body.get("duplicate")),
         delivered_at=body.get("delivered_at"),
         published_to_youtube=bool(body.get("published_to_youtube")),
+        cleanup_status=body.get("cleanup_status"),
+        cleanup_error=body.get("cleanup_error"),
+        cleanup_complete=bool(body.get("cleanup_complete")),
+        cleanup_pending=bool(body.get("cleanup_pending")),
+        confirmed_at=body.get("confirmed_at"),
+        confirmed_by=body.get("confirmed_by"),
+        retention_deadline=body.get("retention_deadline"),
+        package_age_days=body.get("package_age_days"),
+        media_bytes=body.get("media_bytes"),
     )
