@@ -68,6 +68,22 @@ Authentication uses `SHADOW_AI_SERVICE_SECRET` (or `SHADOW_CLOUDFLARE_AI_SECRET`
 Autonomous publishing remains disabled. `YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED=false`
 must stay false. No automatic confirmation is performed.
 
+## Production dispatch (Telegram → GitHub Actions)
+
+Production requests detected in conversation are dispatched to the
+`Shadow Files Telegram Production` workflow
+(`.github/workflows/telegram_production.yml`) by the Cloudflare
+`shadow-files` Worker via GitHub's `workflow_dispatch` API. The workflow
+runs the existing `shadow_platform` engine (`Orchestrator.produce()`)
+through `app.telegram_production` and reports completion through the
+authenticated callback `POST /v1/production/callback`.
+
+Inputs: `request_id`, `telegram_update_id`, `chat_id`, `user_id`,
+`conversation_id`, `message`, `operation`.
+
+Concurrency is keyed by `request_id`. Autonomous publishing remains
+false throughout; completion means a review package is ready.
+
 ## Authoritative production path
 
 Cloudflare is the single authoritative Telegram ingress and message-processing

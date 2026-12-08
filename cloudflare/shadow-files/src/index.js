@@ -1789,6 +1789,167 @@ async function sendRetentionWarning(env, metadata, level, ageDays) {
   }
 }
 
+/* ------------------------------------------------------- production dispatch */
+
+function githubSettings(env) {
+  const owner = (env.GITHUB_OWNER || '').trim();
+  const repo = (env.GITHUB_REPO || '').trim();
+  const token = (env.GITHUB_TOKEN || '').trim();
+  const workflow = (env.GITHUB_WORKFLOW || 'telegram_production.yml').trim();
+  const ref = (env.GITHUB_REF || 'main').trim();
+  return { owner, repo, token, workflow, ref };
+}
+
+async function dispatchProductionWorkflow(env, inputs) {
+  const { owner, repo, token, workflow, ref } = githubSettings(env);
+  if (!owner || !repo || !token) {
+    throw new HttpError(503, 'github_dispatch_not_configured');
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+  const body = JSON.stringify({ ref, inputs });
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+        'User-Agent': 'shadow-files-worker',
+      },
+      body,
+    });
+  } catch {
+    throw new HttpError(502, 'github_dispatch_unreachable');
+  }
+  if (response.status === 204) {
+    return { accepted: true };
+  }
+  let detail = '';
+  try {
+    const payload = await response.json();
+    detail = typeof payload?.message === 'string' ? payload.message.slice(0, 200) : '';
+  } catch {
+    detail = '';
+  }
+  throw new HttpError(502, 'github_dispatch_failed', { github_status: response.status, detail });
+}
+
+const PRODUCTION_CALLBACK_DEDUP_BY_ENV = new WeakMap();
+
+function processedCallbacks(env) {
+  let set = PRODUCTION_CALLBACK_DEDUP_BY_ENV.get(env);
+  if (!set) {
+    set = new Set();
+    PRODUCTION_CALLBACK_DEDUP_BY_ENV.set(env, set);
+  }
+  return set;
+}
+
+function callbackSecret(env) {
+  return (
+    env.SHADOW_CALLBACK_SECRET ||
+    env.SHADOW_WORKER_SECRET ||
+    ''
+  ).trim();
+}
+
+async function verifyCallback(request, env, bodyBytes) {
+  const secret = callbackSecret(env);
+  if (!secret) throw new HttpError(503, 'callback_secret_not_configured');
+  const timestamp = request.headers.get('x-shadow-timestamp');
+  const signature = request.headers.get('x-shadow-signature');
+  if (!timestamp || !signature) throw new HttpError(401, 'missing_signature');
+  const seconds = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(seconds)) throw new HttpError(401, 'invalid_timestamp');
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - seconds) > AUTH_WINDOW_SECONDS) throw new HttpError(401, 'stale_timestamp');
+  const url = new URL(request.url);
+  const bodyHash = await sha256Hex(bodyBytes);
+  const canonical = [request.method.toUpperCase(), url.pathname, timestamp, bodyHash].join('\n');
+  const expected = await hmacHex(secret, canonical);
+  if (!timingSafeEqual(expected, signature.trim().toLowerCase())) {
+    throw new HttpError(401, 'invalid_signature');
+  }
+}
+
+async function handleProductionCallback(request, env, bodyBytes) {
+  await verifyCallback(request, env, bodyBytes);
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bodyBytes));
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+  const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
+  if (!requestId) throw new HttpError(400, 'missing_request_id');
+  const status = typeof body?.status === 'string' ? body.status : 'UNKNOWN';
+  const detail = typeof body?.detail === 'string' ? body.detail.slice(0, 500) : '';
+  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id : '';
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id : String(env.TELEGRAM_CHAT_ID || '');
+
+  const seen = processedCallbacks(env);
+  if (seen.has(requestId)) {
+    return json({ ok: true, duplicate: true, request_id: requestId });
+  }
+
+  // Notify Telegram (best effort, no secrets in text).
+  try {
+    const text = status === 'OK'
+      ? `Production complete. Review package is ready (request ${requestId}).\n${detail}`.trim()
+      : `Production failed (request ${requestId}).\n${detail}`.trim();
+    if (text) {
+      await telegramCall(env, 'sendMessage', { chat_id: chatId, text: text.slice(0, 4000) });
+    }
+  } catch {
+    // Notification failure must not fail the callback.
+  }
+
+  seen.add(requestId);
+  return json({ ok: true, accepted: true, request_id: requestId, status });
+}
+
+async function handleProductionDispatch(request, env, bodyBytes) {
+  // Authenticated by the platform HMAC (same as other management routes).
+  await authenticate(request, env, bodyBytes);
+  let body;
+  try {
+    body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+  const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
+  const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
+  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id.trim() : '';
+  const message = typeof body?.message === 'string' ? body.message.trim() : '';
+  const operation = typeof body?.operation === 'string' ? body.operation.trim() : 'produce';
+  const updateId = body?.telegram_update_id;
+
+  if (!requestId) throw new HttpError(400, 'missing_request_id');
+  if (!chatId) throw new HttpError(400, 'missing_chat_id');
+  if (!userId) throw new HttpError(400, 'missing_user_id');
+  if (!message) throw new HttpError(400, 'missing_message');
+  if (operation !== 'produce' && operation !== 'status') throw new HttpError(400, 'invalid_operation');
+  if (conversationId && conversationId !== `telegram:${chatId}:${userId}`) {
+    throw new HttpError(400, 'invalid_conversation_id');
+  }
+
+  const inputs = {
+    request_id: requestId,
+    telegram_update_id: updateId != null ? String(updateId) : '',
+    chat_id: chatId,
+    user_id: userId,
+    conversation_id: conversationId || `telegram:${chatId}:${userId}`,
+    message: message.slice(0, 4000),
+    operation,
+  };
+
+  const result = await dispatchProductionWorkflow(env, inputs);
+  return json({ ok: true, accepted: result.accepted === true, request_id: requestId });
+}
+
 /* ------------------------------------------------------------------ router */
 
 async function route(request, env) {
@@ -1826,6 +1987,13 @@ async function route(request, env) {
   // that assistant-only updates do not require a bucket binding.
   if (request.method === 'POST' && path === '/v1/telegram/webhook') {
     return telegramWebhook(request, env, bodyBytes);
+  }
+
+  if (request.method === 'POST' && path === '/v1/production/dispatch') {
+    return handleProductionDispatch(request, env, bodyBytes);
+  }
+  if (request.method === 'POST' && path === '/v1/production/callback') {
+    return handleProductionCallback(request, env, bodyBytes);
   }
 
   if (!env.PUBLISHING_BUCKET) {

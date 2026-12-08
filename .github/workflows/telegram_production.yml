@@ -1,0 +1,189 @@
+# Shadow Files Telegram production dispatch.
+#
+# Inbound Telegram transport is the Cloudflare Worker "shadow-files"
+# (https://shadow-files.<account>.workers.dev/v1/telegram/webhook), which
+# validates the update, dispatches this workflow with workflow_dispatch and
+# reports progress/completion through the secure callback contract.
+#
+# This workflow processes exactly one production request per run. Every input
+# the gateway may send is declared here, so a dispatch that omits a required
+# value fails validation instead of being silently dropped.
+#
+# Production completion means a review package is ready, NOT published.
+# YouTube upload/publication never runs automatically.
+
+name: Shadow Files Telegram Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: "Production request ID (idempotency key)"
+        required: true
+        type: string
+      telegram_update_id:
+        description: "Telegram update ID for idempotency"
+        required: false
+        default: ''
+        type: string
+      chat_id:
+        description: "Telegram chat ID"
+        required: true
+        type: string
+      user_id:
+        description: "Telegram user ID"
+        required: true
+        type: string
+      conversation_id:
+        description: "Stable conversation ID (telegram:<chat_id>:<user_id>)"
+        required: true
+        type: string
+      message:
+        description: "Original user message"
+        required: true
+        type: string
+      operation:
+        description: "Structured operation name"
+        required: false
+        default: 'produce'
+        type: string
+
+concurrency:
+  group: shadow-files-production-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            python3 -m pip install -r requirements.txt
+          fi
+
+      - name: Validate inputs
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          TELEGRAM_UPDATE_ID: ${{ inputs.telegram_update_id }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          USER_ID: ${{ inputs.user_id }}
+          CONVERSATION_ID: ${{ inputs.conversation_id }}
+          MESSAGE: ${{ inputs.message }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          def require(name, value, *, max_len=4000, pattern=None):
+              if not value or not str(value).strip():
+                  raise SystemExit(f"missing input: {name}")
+              if len(str(value)) > max_len:
+                  raise SystemExit(f"input too long: {name}")
+              if pattern is not None and not re.fullmatch(pattern, str(value)):
+                  raise SystemExit(f"invalid input: {name}")
+              return str(value).strip()
+
+          request_id = require("request_id", os.environ["REQUEST_ID"], max_len=128, pattern=r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+          chat_id = require("chat_id", os.environ["CHAT_ID"], max_len=64, pattern=r"-?[0-9]{1,20}")
+          user_id = require("user_id", os.environ["USER_ID"], max_len=64, pattern=r"[0-9]{1,20}")
+          conversation_id = require("conversation_id", os.environ["CONVERSATION_ID"], max_len=256, pattern=r"telegram:-?[0-9]+:[0-9]+")
+          message = require("message", os.environ["MESSAGE"], max_len=4000)
+          operation = (os.environ.get("OPERATION") or "produce").strip() or "produce"
+          if operation not in {"produce", "status"}:
+              raise SystemExit("invalid operation")
+          update_id = (os.environ.get("TELEGRAM_UPDATE_ID") or "").strip()
+          if update_id and not re.fullmatch(r"[0-9]{1,20}", update_id):
+              raise SystemExit("invalid telegram_update_id")
+
+          # Re-derive conversation id to prevent spoofing.
+          expected = f"telegram:{chat_id}:{user_id}"
+          if conversation_id != expected:
+              raise SystemExit("conversation_id does not match chat_id/user_id")
+
+          print("inputs validated")
+          PY
+
+      - name: Run production
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          TELEGRAM_UPDATE_ID: ${{ inputs.telegram_update_id }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          USER_ID: ${{ inputs.user_id }}
+          CONVERSATION_ID: ${{ inputs.conversation_id }}
+          MESSAGE: ${{ inputs.message }}
+          OPERATION: ${{ inputs.operation }}
+          CALLBACK_URL: ${{ secrets.SHADOW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.SHADOW_CALLBACK_SECRET }}
+          YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED: "false"
+        run: |
+          set -euo pipefail
+          python3 -m app.telegram_production
+
+      - name: Report failure to Telegram via callback
+        if: failure()
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          USER_ID: ${{ inputs.user_id }}
+          CONVERSATION_ID: ${{ inputs.conversation_id }}
+          CALLBACK_URL: ${{ secrets.SHADOW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.SHADOW_CALLBACK_SECRET }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          if [ -z "$CALLBACK_URL" ] || [ -z "$CALLBACK_SECRET" ]; then
+            echo "callback skipped: missing CALLBACK_URL/CALLBACK_SECRET"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, time, urllib.request
+          base = os.environ["CALLBACK_URL"].rstrip("/")
+          secret = os.environ["CALLBACK_SECRET"]
+          body = {
+              "request_id": os.environ["REQUEST_ID"],
+              "status": "FAILED",
+              "detail": "workflow failed",
+              "run_url": os.environ["RUN_URL"],
+          }
+          data = json.dumps(body, sort_keys=True).encode()
+          ts = str(int(time.time()))
+          digest = hashlib.sha256(data).hexdigest()
+          pathname = "/v1/production/callback"
+          sig = hmac.new(secret.encode(), f"POST\n{pathname}\n{ts}\n{digest}".encode(), hashlib.sha256).hexdigest()
+          req = urllib.request.Request(
+              base + pathname,
+              data=data,
+              headers={
+                  "content-type": "application/json",
+                  "x-shadow-timestamp": ts,
+                  "x-shadow-signature": sig,
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  print(r.status, r.read().decode()[:200])
+          except Exception as exc:
+              print("callback failed:", exc)
+          PY

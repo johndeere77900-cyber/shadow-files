@@ -98,6 +98,9 @@ class TelegramAssistant:
         if not self._authorized(message):
             return self._single(message, "This chat is not authorized.")
 
+        if self._is_production_request(text):
+            return self._handle_production_request(message, text, update_id=update_id)
+
         return self._answer_with_ai(message, text, update_id=update_id)
 
     def _authorized(self, message: IncomingMessage) -> bool:
@@ -106,6 +109,50 @@ class TelegramAssistant:
         if self.authorized_user_id is not None and message.user_id != self.authorized_user_id:
             return False
         return True
+
+    _PRODUCTION_KEYWORDS = (
+        "make a video",
+        "make video",
+        "create a video",
+        "create video",
+        "produce a video",
+        "produce video",
+        "render a video",
+        "new video",
+        "video about",
+        "documentary about",
+    )
+
+    def _is_production_request(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        return any(keyword in lowered for keyword in self._PRODUCTION_KEYWORDS)
+
+    def _handle_production_request(
+        self,
+        message: IncomingMessage,
+        text: str,
+        *,
+        update_id: int | None = None,
+    ) -> AssistantResponse:
+        conversation_id = self.memory.conversation_id(message.chat_id, message.user_id)
+        result = self.tools.dispatch_production(
+            request_id=None,
+            chat_id=message.chat_id,
+            user_id=message.user_id,
+            conversation_id=conversation_id,
+            message=text,
+            operation="produce",
+        )
+        if not result.ok:
+            fallback = "I could not submit the production request. Please try again."
+            return self._single(message, fallback, failed=True, reason=str(result.data.get("error")))
+        request_id = result.data.get("request_id")
+        reply = (
+            f"Production request accepted (request {request_id}).\n"
+            "The video will be produced and a review package will be sent "
+            "when ready. No publication has been performed."
+        )
+        return self._single(message, reply)
 
     def _answer_with_ai(
         self,
