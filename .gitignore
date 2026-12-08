@@ -40,11 +40,16 @@ Thumbs.db
 tmp/
 temp/
 
-# Generated media
+# Generated media and platform data
 media/
 output/
 renders/
 thumbnails/
+data/
+models/
+
+# Local media builds
+.build-*/
 
 # Local build artifacts
 build/

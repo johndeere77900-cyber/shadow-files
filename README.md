@@ -1,71 +1,85 @@
 # Shadow Files
 
-Shadow Files is a Python-based true-crime documentary production agent.
+Shadow Files is a Python-based, multi-channel YouTube content production
+platform. It began as a true-crime documentary agent and now operates two
+independent channels — a documentary channel and a football channel — with a
+shared platform underneath.
 
 The system is designed around:
 
-- evidence-first investigation
-- source and claim tracking
-- factual verification
-- controlled story and script production
-- media production
-- quality control
-- human approval
-- Telegram-based control and notifications
-- scheduled YouTube publication
+- evidence-first research with source and claim provenance
+- channel isolation for identity, research, scripts, assets, publishing and analytics
+- controlled story and script production with claim traceability
+- native media production (timeline, narration, subtitles, cards, thumbnails, render)
+- quality control against real rendered output
+- human approval before publication
+- local-first operation: no paid AI, voice, editing or media service is required
+- scheduled YouTube publication through the official API when authorised
+- Telegram-based control and notifications (existing)
 
-## Phase 6 — Python Foundation
+## Platform (new in this branch)
 
-Phase 6 establishes the core software foundation before higher-level
-features are added.
+The platform lives in `shadow_platform/` and is additive: the original
+`app/`, `database/` and `shadow_core/` packages and all 496 existing tests are
+unchanged and still pass.
 
-Current foundation components:
+```bash
+python -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+./.venv/bin/python -m shadow_platform init
+./.venv/bin/python -m shadow_platform health
+./.venv/bin/python -m shadow_platform dashboard --port 8787
+```
 
-- configuration
-- controlled case state machine
-- immutable audit events
-- unique job IDs
-- authorization
-- retry policy
-- provider interfaces
-- automated tests
+| Area | Module |
+| --- | --- |
+| Channels, branding, settings, memory | `shadow_platform/channels.py` |
+| Channel-scoped data access | `shadow_platform/scoping.py`, repositories |
+| Versioned migrations | `shadow_platform/schema.py`, `db.py` |
+| Durable queue, leases, retries | `shadow_platform/jobs.py` |
+| Workers and heartbeats | `shadow_platform/workers.py` |
+| Offline research library (FTS5, PDF/DOCX) | `shadow_platform/research.py` |
+| Trend, strategy, script engines | `trends.py`, `strategy.py`, `scripting.py` |
+| Production studio (FFmpeg/Pillow) | `shadow_platform/production/` |
+| Quality control | `production/quality.py` |
+| Publication gate + YouTube client | `publishing.py`, `youtube.py` |
+| Analytics and growth | `analytics.py` |
+| Dashboard | `dashboard.py` |
+| Capability detection | `capabilities.py` |
 
-## Publication Architecture
+Documentation:
 
-The initial production publication path is:
+- [Repository audit](docs/AUDIT.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Operations and recovery](docs/OPERATIONS.md)
+- [Deployment and hardware](docs/DEPLOYMENT.md)
+- [Val Town migration](docs/VATLOWN_MIGRATION.md)
+- [Verification record](docs/VERIFICATION.md)
+
+## Publication architecture
+
+The production publication path is:
 
 Shadow Files
 → completed video
+→ quality report (PASS/WARNING/FAIL)
 → complete YouTube metadata package
-→ Telegram dashboard
-→ human review
-→ manual YouTube upload
+→ human approval by an authorised role
+→ uploaded to the channel's own authorised YouTube connection
 
-This keeps final publication under human control.
+An unapproved or failing production never reaches upload. Duplicate upload of
+the same project is prevented by a database constraint and an idempotent
+publish path.
 
-Automated YouTube API publishing remains a future optional capability
-and must be separately qualified before being enabled.
+## Provider architecture
 
-## Provider Architecture
+External services are accessed through provider interfaces rather than being
+embedded in the core system. The platform detects local capabilities and
+reports what is missing; it never silently substitutes a paid hosted service.
 
-External services are accessed through provider interfaces rather than
-being embedded directly into the core system.
+## Case lifecycle
 
-Planned provider categories include:
-
-- research
-- language model
-- image
-- voice
-- video
-- storage
-
-This allows providers to be replaced without redesigning Shadow Files'
-core architecture.
-
-## Case Lifecycle
-
-The planned primary lifecycle is:
+The existing case lifecycle is unchanged:
 
 IDEA
 → CASE_SELECTED
@@ -84,15 +98,12 @@ IDEA
 → SCHEDULED
 → PUBLISHED
 
-Failure and intervention states are also supported.
-
 ## Testing
-
-Foundation tests are located in:
-
-`tests/test_foundation.py`
-
-Run them with:
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+496 legacy tests plus the platform suite. Media integration tests are skipped
+when FFmpeg or Pillow is not installed, and the skip is reported rather than
+counted as a pass.

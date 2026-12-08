@@ -1,0 +1,25 @@
+# Shadow Files platform dependencies.
+#
+# Core orchestration, research indexing, job queue, scripting and the
+# dashboard use only the Python standard library.
+#
+# The packages below are LOCAL media engines. They are optional at import
+# time: when absent, the platform reports the capability as unavailable
+# and refuses to render/narrate rather than calling a paid hosted service.
+
+# Bundled static FFmpeg binary used as the codec engine for rendering.
+imageio-ffmpeg>=0.5,<1.0
+
+# Local image composition for scene cards and thumbnails.
+Pillow>=10.0,<14.0
+
+# Local PDF text extraction for research ingestion.
+pypdf>=4.0,<8.0
+
+# Optional local narration (install separately with a voice model):
+#   pip install piper-tts
+#   set SHADOW_TTS_VOICE=/path/to/en_US-<voice>.onnx
+#
+# Optional local transcription (install separately with a model):
+#   pip install faster-whisper
+#   set SHADOW_WHISPER_MODEL=/path/to/model
