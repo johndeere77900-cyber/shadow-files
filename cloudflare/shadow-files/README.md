@@ -140,3 +140,27 @@ changed by the deploy; the Worker is bound to the bucket through
   across packages, only per-package reads. The platform database remains the
   source of truth for the lifecycle.
 - No inbound webhook: the platform polls `GET /v1/packages` for status.
+
+## Telegram webhook (authoritative assistant path)
+
+The Worker is the single authoritative Telegram ingress. Telegram must be
+configured once with `setWebhook` pointing at `/v1/telegram/webhook` with a
+`secret_token` matching `TELEGRAM_WEBHOOK_SECRET`. The webhook handles:
+
+- `/start` and `/help` directly.
+- ordinary text and edited messages via the `AI_SERVICE` service binding to the
+  private `shadow-files-ai` Worker (HMAC-authenticated `POST /v1/ai/chat`).
+- `confirm:<channel>:<package_id>` callback queries through the existing
+  validated confirmation path.
+
+The Python `app/telegram/__main__.py` entry point is a separate local /
+development adapter and must not run alongside this webhook.
+
+Additional bindings/secrets for the assistant path:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `AI_SERVICE` | service binding → `shadow-files-ai` | private AI Worker |
+| `SHADOW_AI_SERVICE_SECRET` | secret | HMAC secret for the AI Worker (aliases: `SHADOW_CLOUDFLARE_AI_SECRET`, `SHADOW_AI_SECRET`) |
+| `SHADOW_AI_SERVICE_URL` | var/secret | optional direct AI Worker base URL (aliases: `SHADOW_CLOUDFLARE_AI_URL`, `SHADOW_AI_URL`) |
+| `TELEGRAM_WEBHOOK_SECRET` | secret | Telegram webhook secret token |

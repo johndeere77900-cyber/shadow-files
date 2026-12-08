@@ -23,6 +23,12 @@
       "bucket_name": "shadow-files-publishing"
     }
   ],
+  "services": [
+    {
+      "binding": "AI_SERVICE",
+      "service": "shadow-files-ai"
+    }
+  ],
   "triggers": {
     "crons": ["0 * * * *"]
   },

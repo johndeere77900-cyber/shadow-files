@@ -1,5 +1,13 @@
 """
-Shadow Files Telegram runtime entry point.
+Shadow Files Telegram runtime entry point (LOCAL / DEVELOPMENT ADAPTER ONLY).
+
+This module is a long-polling adapter for local development and testing. It
+is NOT the production Telegram ingress. Production traffic is handled by the
+Cloudflare ``shadow-files`` Worker webhook at ``/v1/telegram/webhook``.
+
+Do not run this polling entry point alongside the production webhook: it
+would create a competing consumer and duplicate responses. It must not
+register or overwrite a Telegram webhook.
 
 This module starts the configured Telegram transport, authorizes
 incoming messages, and passes authorized commands into the application
