@@ -25,6 +25,7 @@ from typing import Any
 from uuid import uuid4
 
 from shadow_platform.audit import PlatformAudit
+from shadow_platform.cloudflare import CloudflareError, CloudflarePublishingClient
 from shadow_platform.config import PlatformConfig
 from shadow_platform.db import iso, utcnow
 from shadow_platform.delivery import (
@@ -301,12 +302,20 @@ class ManualPublishingService:
         actor: str = "system",
         delivery: TelegramDelivery | None = None,
         link_provider: SignedLinkProvider | None = None,
+        cloud: CloudflarePublishingClient | None = None,
     ) -> None:
         self._connection = connection
         self._config = config
         self._actor = actor
         self.audit = PlatformAudit(connection)
         self.settings = TelegramSettings.from_config(config)
+        # When a Cloudflare Worker is configured the package is stored in R2
+        # and delivered by the Worker (which holds the Telegram credentials).
+        self.cloud = (
+            cloud
+            if cloud is not None
+            else CloudflarePublishingClient.from_config(config)
+        )
         self._delivery = delivery
         self._links = (
             link_provider
@@ -475,6 +484,15 @@ class ManualPublishingService:
         if package.status == MANUALLY_PUBLISHED and not force:
             return package
 
+        if self.cloud is not None:
+            return self._deliver_via_cloud(
+                scope,
+                package_id,
+                package=package,
+                force=force,
+                await_manual=await_manual,
+            )
+
         if not self.settings.configured:
             self._set(
                 package_id,
@@ -617,6 +635,159 @@ class ManualPublishingService:
                     [receipt.message_id for receipt in receipts]
                 ),
             )
+
+    # -- Cloudflare handoff -------------------------------------------
+
+    def _deliver_via_cloud(
+        self,
+        scope: ChannelScope,
+        package_id: str,
+        *,
+        package: PublishingPackage,
+        force: bool,
+        await_manual: bool,
+    ) -> PublishingPackage:
+        """Hand the package to the Cloudflare Worker (R2 + Telegram delivery).
+
+        The Worker stores the package in the dedicated R2 bucket, signs
+        time-limited download links and sends the parts to Telegram. The
+        lifecycle remains the platform's: only a confirmed delivery moves the
+        package to ``TELEGRAM_DELIVERED``. Any transport, authentication or
+        Telegram problem is recorded verbatim on the package so a retry can
+        resume without losing the render or the publication.
+        """
+
+        attempt = package.delivery_attempts + 1
+        self._set(
+            package_id,
+            status=TELEGRAM_DELIVERY_PENDING,
+            delivery_attempts=attempt,
+            error=None,
+        )
+
+        try:
+            stored = self.cloud.ensure_package(package)
+            already = stored.get("files") or {}
+            for kind, path, content_type, digest in self._cloud_files(package):
+                if (already.get(kind) or {}).get("sha256") == digest:
+                    continue
+                self.cloud.upload_file(
+                    channel_slug=package.channel_slug,
+                    package_id=package_id,
+                    kind=kind,
+                    path=path,
+                    content_type=content_type,
+                )
+            result = self.cloud.deliver(
+                channel_slug=package.channel_slug,
+                package_id=package_id,
+                force=force,
+            )
+        except CloudflareError as exc:
+            message = f"Cloudflare delivery blocked: {exc}"
+            self._set(package_id, status=TELEGRAM_DELIVERY_FAILED, error=message)
+            self.audit.record(
+                actor=self._actor,
+                action="package.deliver",
+                target=package_id,
+                channel_id=scope.channel_id,
+                result=TELEGRAM_DELIVERY_FAILED,
+                detail={
+                    "error": message,
+                    "attempt": attempt,
+                    "transport": "cloudflare",
+                },
+            )
+            return self.get(scope, package_id)
+
+        parts = result.parts or {}
+        video = parts.get("video") or {}
+        photo = parts.get("thumbnail_photo") or {}
+        document = parts.get("thumbnail_document") or {}
+        metadata_ids = (parts.get("metadata") or {}).get("message_ids") or []
+        links = list((result.links or {}).values())
+        self._set(
+            package_id,
+            video_message_id=video.get("message_id"),
+            thumbnail_photo_message_id=photo.get("message_id"),
+            thumbnail_document_message_id=document.get("message_id"),
+            text_message_ids=json.dumps([int(item) for item in metadata_ids]),
+            delivery_method=video.get("method"),
+            delivery_links=json.dumps(links),
+            error=result.error,
+        )
+
+        if result.status in DELIVERED_STATUSES:
+            self._set(
+                package_id,
+                status=TELEGRAM_DELIVERED,
+                delivered_at=utcnow(),
+                error=None,
+            )
+            self.audit.record(
+                actor=self._actor,
+                action="package.deliver",
+                target=package_id,
+                channel_id=scope.channel_id,
+                detail={
+                    "attempt": attempt,
+                    "transport": "cloudflare",
+                    "delivery_method": video.get("method"),
+                    "links": len(links),
+                },
+            )
+            if await_manual:
+                self._set(package_id, status=MANUAL_PUBLICATION_PENDING)
+                self.audit.record(
+                    actor=self._actor,
+                    action="package.await_manual_publication",
+                    target=package_id,
+                    channel_id=scope.channel_id,
+                )
+        else:
+            reason = result.error or "delivery was not confirmed"
+            self._set(
+                package_id,
+                status=TELEGRAM_DELIVERY_FAILED,
+                error=f"Cloudflare delivery failed: {reason}",
+            )
+            self.audit.record(
+                actor=self._actor,
+                action="package.deliver",
+                target=package_id,
+                channel_id=scope.channel_id,
+                result=TELEGRAM_DELIVERY_FAILED,
+                detail={"error": reason, "attempt": attempt, "transport": "cloudflare"},
+            )
+        return self.get(scope, package_id)
+
+    def _cloud_files(
+        self, package: PublishingPackage
+    ) -> list[tuple[str, str, str, str | None]]:
+        """Files handed to the Worker, with the digest used to skip re-uploads."""
+
+        files: list[tuple[str, str, str, str | None]] = []
+        if package.video_path:
+            files.append(
+                ("video", package.video_path, "video/mp4", package.video_sha256)
+            )
+        if package.thumbnail_path:
+            suffix = Path(package.thumbnail_path).suffix.lower()
+            content_type = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }.get(suffix, "image/png")
+            files.append(
+                (
+                    "thumbnail",
+                    package.thumbnail_path,
+                    content_type,
+                    package.thumbnail_sha256,
+                )
+            )
+        return files
 
     # -- manual outcome -----------------------------------------------
 

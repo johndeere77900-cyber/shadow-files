@@ -17,6 +17,7 @@ DEFAULT_DATABASE_URL = "sqlite:///shadow_files.db"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_TELEGRAM_DOCUMENT_LIMIT = 50 * 1024 * 1024
 DEFAULT_DELIVERY_LINK_TTL_SECONDS = 7 * 24 * 3600
+DEFAULT_CLOUDFLARE_LINK_TTL_SECONDS = 7 * 24 * 3600
 
 
 def _bool(name: str, default: str = "false") -> bool:
@@ -79,6 +80,13 @@ class PlatformConfig:
     delivery_link_base_url: str | None = None
     delivery_link_secret: str | None = field(default=None, repr=False)
     delivery_link_ttl_seconds: int = DEFAULT_DELIVERY_LINK_TTL_SECONDS
+
+    # Optional Cloudflare Worker handoff. When both values are present the
+    # package is stored in R2 and delivered by the Worker; the Worker holds
+    # the Telegram credentials. Without them delivery is direct to Telegram.
+    cloudflare_publishing_url: str | None = None
+    cloudflare_publishing_secret: str | None = field(default=None, repr=False)
+    cloudflare_link_ttl_seconds: int = DEFAULT_CLOUDFLARE_LINK_TTL_SECONDS
 
     @property
     def publishing_mode(self) -> str:
@@ -149,6 +157,16 @@ class PlatformConfig:
             delivery_link_ttl_seconds=_int(
                 "SHADOW_DELIVERY_LINK_TTL_SECONDS",
                 DEFAULT_DELIVERY_LINK_TTL_SECONDS,
+            ),
+            cloudflare_publishing_url=(
+                os.getenv("SHADOW_CLOUDFLARE_PUBLISHING_URL") or None
+            ),
+            cloudflare_publishing_secret=(
+                os.getenv("SHADOW_CLOUDFLARE_PUBLISHING_SECRET") or None
+            ),
+            cloudflare_link_ttl_seconds=_int(
+                "SHADOW_CLOUDFLARE_LINK_TTL_SECONDS",
+                DEFAULT_CLOUDFLARE_LINK_TTL_SECONDS,
             ),
         )
 

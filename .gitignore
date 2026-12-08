@@ -65,3 +65,8 @@ client_secret*.json
 # Local production demonstration workspaces / delivery artefacts
 .demo-*/
 artifacts/*.mp4
+
+# Cloudflare Worker tooling
+node_modules/
+.wrangler/
+.dev.vars

@@ -84,6 +84,19 @@ Each package is bound to exactly one channel and one project, and carries:
 The same information is stored in the `publishing_packages` table and rendered
 as the Telegram text message, so nothing depends on chat history.
 
+## Cloudflare delivery (R2 + Worker)
+
+Set `SHADOW_CLOUDFLARE_PUBLISHING_URL` and
+`SHADOW_CLOUDFLARE_PUBLISHING_SECRET` to hand each package to the
+`shadow-files` Worker instead of posting it directly from the production host.
+The Worker stores the video and thumbnail in the dedicated
+`shadow-files-publishing` R2 bucket, signs time-limited download links, sends
+the package to Telegram and reports the confirmed message ids back. The
+Telegram bot token can then live only in Cloudflare. Without those two
+variables nothing changes: delivery stays direct to the Bot API.
+
+Full contract, endpoints and deployment steps: [Cloudflare delivery](CLOUDFLARE_PUBLISHING.md).
+
 ## Telegram delivery rules
 
 1. The video is sent as a **document** with the title as its caption.
@@ -204,6 +217,9 @@ but **no message was sent to Telegram**.
 | Large-file fallback | video above the configured limit is not uploaded; signed expiring link generated and verified; tampered signature rejected |
 | Persistence | package status and metadata read back from a new process-equivalent connection |
 | Forced delivery dedupe | a delivered package is not re-sent without `--force` |
+| Cloudflare delivery path (`tests/test_platform_cloudflare_publishing.py`) | 10 tests OK: lifecycle mapping, retry without re-uploading the video, Worker refusal, unreachable blocker, channel isolation, `mark_published` never touches the publication |
+| Worker unit suite (`cloudflare/shadow-files`, `node --test`) | 13 tests OK: HMAC auth and replay window, checksum and size/type validation, signed links + expiry + tamper rejection, cross-channel rejection, duplicate delivery, partial-failure retry, oversized fallback, `/v1/publish` refusal, no token leakage |
+| Worker in real workerd (`scripts/workerd_smoke.py`) | 9/9 checks with a real local R2 binding and a fake Bot API: health, upload, delivery (4 Telegram calls), byte-identical signed download, expired/tampered links `403`, duplicate send `0`, football/documentary isolation, no secret in responses or logs |
 
 ## Remaining limitations
 
@@ -211,6 +227,11 @@ but **no message was sent to Telegram**.
   was available, so confirmation was verified against a local Bot API double.
   Real delivery requires `SHADOW_TELEGRAM_BOT_TOKEN` and
   `SHADOW_TELEGRAM_CHAT_ID` and one `package --action deliver` run.
+- **The Cloudflare Worker is implemented, tested in workerd and committed, but
+  not deployed.** The environment has no Cloudflare credentials, so the
+  production Worker still runs its previous code and the R2 delivery path is
+  inactive until `npx wrangler deploy` is run with the owner's account and
+  `SHADOW_WORKER_SECRET` is set.
 - No public download host is provided; oversized packages need an operator-run
   host and the two link variables.
 - Playlist “recommendation” is a name, not a created YouTube playlist: the

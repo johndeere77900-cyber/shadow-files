@@ -47,6 +47,7 @@ python -m venv .venv
 | Quality control | `production/quality.py` |
 | Publication gate + YouTube client | `publishing.py`, `youtube.py` |
 | Manual packages + Telegram delivery | `manual_publishing.py`, `delivery.py` |
+| Cloudflare package delivery (R2 + signed links) | `cloudflare/shadow-files/`, `shadow_platform/cloudflare.py` |
 | Analytics and growth | `analytics.py` |
 | Dashboard | `dashboard.py` |
 | Capability detection | `capabilities.py` |
@@ -61,6 +62,7 @@ Documentation:
 
 - [Odessa master architecture and roadmap](docs/ODESSA_MASTER_ARCHITECTURE.md)
 - [Manual publishing mode (Telegram packages)](docs/MANUAL_PUBLISHING.md)
+- [Cloudflare delivery for publishing packages](docs/CLOUDFLARE_PUBLISHING.md)
 - [YouTube OAuth setup](docs/YOUTUBE_OAUTH_SETUP.md)
 - [Production demonstration](docs/PRODUCTION_DEMO.md)
 - [Repository audit](docs/AUDIT.md)

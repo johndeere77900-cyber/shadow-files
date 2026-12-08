@@ -77,6 +77,9 @@ Never commit credentials. Provide at runtime:
 | `SHADOW_DELIVERY_LINK_BASE_URL` | operator-run file host base URL for oversized packages |
 | `SHADOW_DELIVERY_LINK_SECRET` | HMAC secret for expiring package download links (secret) |
 | `SHADOW_DELIVERY_LINK_TTL_SECONDS` | signed link lifetime (default 7 days) |
+| `SHADOW_CLOUDFLARE_PUBLISHING_URL` | Cloudflare Worker base URL; enables R2 + Worker delivery instead of direct Telegram |
+| `SHADOW_CLOUDFLARE_PUBLISHING_SECRET` | shared HMAC secret with the Worker (secret, never logged) |
+| `SHADOW_CLOUDFLARE_LINK_TTL_SECONDS` | Worker signed link lifetime (default 7 days) |
 | `TAVILY_API_KEY` | existing optional research provider only |
 
 YouTube credentials are **files**, not environment variables:

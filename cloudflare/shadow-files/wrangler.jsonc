@@ -1,0 +1,32 @@
+// Shadow Files publishing Worker.
+//
+// Manual publishing mode only: this Worker stores completed packages in R2,
+// signs time-limited download links and hands the package to Telegram. It
+// never uploads to YouTube and never runs FFmpeg/Piper.
+//
+// Secrets are set with `wrangler secret put` and are never committed:
+//   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (already configured in the account),
+//   SHADOW_WORKER_SECRET (shared with the production platform),
+//   SHADOW_LINK_SECRET (optional; defaults to a key derived from
+//   SHADOW_WORKER_SECRET), GITHUB_OWNER, GITHUB_REPO, GITHUB_TOKEN.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shadow-files",
+  "main": "src/index.js",
+  "compatibility_date": "2025-03-01",
+  "observability": {
+    "enabled": true
+  },
+  "r2_buckets": [
+    {
+      "binding": "PUBLISHING_BUCKET",
+      "bucket_name": "shadow-files-publishing"
+    }
+  ],
+  "vars": {
+    "TELEGRAM_API_BASE": "https://api.telegram.org",
+    "MAX_UPLOAD_BYTES": "104857600",
+    "LINK_TTL_SECONDS": "604800",
+    "TELEGRAM_MAX_DOCUMENT_BYTES": "52428800"
+  }
+}

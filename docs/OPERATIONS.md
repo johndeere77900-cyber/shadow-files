@@ -95,6 +95,9 @@ the lease expires.
 | Telegram delivery fails | package `TELEGRAM_DELIVERY_FAILED` with the reason; every confirmed part is kept | `package --action retry --package <ID>`; only missing parts are resent |
 | Telegram not configured | package `TELEGRAM_DELIVERY_PENDING`, nothing sent | set the bot token/chat id, then retry |
 | Video above the Telegram limit | delivery fails explicitly unless a signed link provider is configured | configure `SHADOW_DELIVERY_LINK_BASE_URL`/`SHADOW_DELIVERY_LINK_SECRET`, then retry |
+| Cloudflare Worker unreachable | package `TELEGRAM_DELIVERY_FAILED` with `Cloudflare Worker at … is unreachable … kept for retry`; render and publication are untouched | restore the Worker/URL, then `package --action retry --package <ID>` |
+| Cloudflare secret rejected | package `TELEGRAM_DELIVERY_FAILED` naming `HTTP 401` only; the secret is never logged | make `SHADOW_CLOUDFLARE_PUBLISHING_SECRET` equal the Worker's `SHADOW_WORKER_SECRET`, then retry |
+| Cloudflare upload rejected | `TELEGRAM_DELIVERY_FAILED` with `checksum_mismatch`/`file_too_large`/`unsupported_content_type` | fix the file or raise `MAX_UPLOAD_BYTES` on the Worker, then retry |
 | Duplicate publish attempt | blocked by `UNIQUE(channel_id, project_id)` and the idempotent publish path | none needed |
 | Database migration interrupted | each migration commits separately; `platform_migrations` records only applied versions | rerun; already-applied versions skip |
 

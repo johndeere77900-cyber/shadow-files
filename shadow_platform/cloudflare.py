@@ -1,0 +1,336 @@
+"""Cloudflare publishing Worker client.
+
+The production platform keeps rendering, narration and quality control. When
+manual publishing mode is active, a finished package is handed to the
+``shadow-files`` Worker, which stores it in the dedicated R2 bucket, issues
+time-limited signed download links and sends it to the owner's Telegram chat.
+
+This module is only the transport to that Worker:
+
+- every request is signed (HMAC-SHA256 over method, path, timestamp and body
+  hash) and the shared secret is never logged or placed in an error message;
+- the Telegram bot token stays in the Worker; the production host never needs
+  it for Cloudflare-backed delivery;
+- the package payload mirrors ``ManualPublishingService`` exactly, so the
+  lifecycle states stay the platform's states (no competing publishing system);
+- a successful upload is never treated as a successful delivery.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from shadow_platform.config import PlatformConfig
+from shadow_platform.errors import PlatformError
+
+DEFAULT_LINK_TTL_SECONDS = 7 * 24 * 3600
+
+
+class CloudflareError(PlatformError):
+    """Raised when the Cloudflare Worker cannot be reached or refuses a request."""
+
+
+@dataclass(frozen=True)
+class CloudflareSettings:
+    """Resolved Worker settings (never printed with the secret)."""
+
+    endpoint: str
+    secret: str = field(repr=False)
+    link_ttl_seconds: int = DEFAULT_LINK_TTL_SECONDS
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.endpoint.strip() and self.secret.strip())
+
+    @classmethod
+    def from_config(cls, config: PlatformConfig) -> "CloudflareSettings | None":
+        if not config.cloudflare_publishing_url or not config.cloudflare_publishing_secret:
+            return None
+        settings = cls(
+            endpoint=config.cloudflare_publishing_url,
+            secret=config.cloudflare_publishing_secret,
+            link_ttl_seconds=config.cloudflare_link_ttl_seconds,
+        )
+        return settings if settings.configured else None
+
+    @property
+    def description(self) -> str:
+        if self.configured:
+            return f"Cloudflare Worker at {self.endpoint}"
+        return (
+            "Cloudflare delivery is not configured (missing "
+            "SHADOW_CLOUDFLARE_PUBLISHING_URL, "
+            "SHADOW_CLOUDFLARE_PUBLISHING_SECRET)"
+        )
+
+
+@dataclass(frozen=True)
+class CloudflareResult:
+    """A Worker delivery result, mapped onto the package lifecycle."""
+
+    status: str
+    parts: dict[str, Any]
+    links: dict[str, str]
+    attempts: int
+    error: str | None = None
+    duplicate: bool = False
+    delivered_at: str | None = None
+    published_to_youtube: bool = False
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _content_type(path: str | Path, fallback: str) -> str:
+    guessed = mimetypes.guess_type(str(path))[0]
+    return guessed or fallback
+
+
+class CloudflarePublishingClient:
+    """Signed client for the ``shadow-files`` Worker."""
+
+    def __init__(self, settings: CloudflareSettings, *, timeout: float = 120.0) -> None:
+        if not settings.configured:
+            raise CloudflareError(settings.description)
+        self.settings = settings
+        self._timeout = timeout
+        self._base = settings.endpoint.rstrip("/")
+
+    # -- configuration -------------------------------------------------
+
+    @classmethod
+    def from_config(
+        cls, config: PlatformConfig
+    ) -> "CloudflarePublishingClient | None":
+        settings = CloudflareSettings.from_config(config)
+        return cls(settings) if settings is not None else None
+
+    @property
+    def description(self) -> str:
+        return self.settings.description
+
+    # -- API -----------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        status, payload = self._request("GET", "/health", auth=False)
+        if status != 200 or not payload.get("ok"):
+            raise CloudflareError(
+                f"Cloudflare Worker health check failed (HTTP {status})."
+            )
+        return payload
+
+    def ensure_package(self, package: Any) -> dict[str, Any]:
+        """Create (or re-send) the package record. Idempotent per channel."""
+
+        payload = package_payload(package)
+        status, body = self._request("POST", "/v1/packages", json_body=payload)
+        if status not in (200, 201):
+            raise CloudflareError(
+                f"Cloudflare refused the package record (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def upload_file(
+        self,
+        *,
+        channel_slug: str,
+        package_id: str,
+        kind: str,
+        path: str | Path,
+        content_type: str | None = None,
+    ) -> dict[str, Any]:
+        file_path = Path(path)
+        if not file_path.is_file():
+            raise CloudflareError(f"{kind} file is missing ({file_path}).")
+        data = file_path.read_bytes()
+        digest = _sha256_hex(data)
+        query = urllib.parse.urlencode(
+            {"channel": channel_slug, "filename": file_path.name}
+        )
+        status, body = self._request(
+            "PUT",
+            f"/v1/packages/{package_id}/files/{kind}?{query}",
+            body=data,
+            content_type=content_type
+            or _content_type(file_path, "application/octet-stream"),
+            extra_headers={"x-shadow-sha256": digest},
+        )
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused the {kind} upload (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return body
+
+    def deliver(
+        self, *, channel_slug: str, package_id: str, force: bool = False
+    ) -> CloudflareResult:
+        query = urllib.parse.urlencode({"channel": channel_slug})
+        status, body = self._request(
+            "POST",
+            f"/v1/packages/{package_id}/deliver?{query}",
+            json_body={"force": force},
+        )
+        # A Telegram refusal is a delivery outcome, not a transport failure:
+        # it carries the package status and the parts already confirmed.
+        if "status" not in body:
+            raise CloudflareError(
+                f"Cloudflare delivery failed (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return _result(body)
+
+    def status(self, *, channel_slug: str, package_id: str) -> CloudflareResult:
+        query = urllib.parse.urlencode(
+            {"channel": channel_slug, "package_id": package_id}
+        )
+        status, body = self._request("GET", f"/v1/packages?{query}")
+        if status != 200:
+            raise CloudflareError(
+                f"Cloudflare refused the package lookup (HTTP {status}: "
+                f"{body.get('error', 'unknown error')})."
+            )
+        return _result(body)
+
+    # -- transport -----------------------------------------------------
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        json_body: dict[str, Any] | None = None,
+        content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        auth: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        if json_body is not None:
+            body = json.dumps(json_body, sort_keys=True).encode("utf-8")
+            content_type = "application/json"
+        body = body or b""
+        pathname = path.split("?", 1)[0]
+        url = f"{self._base}{path}"
+
+        headers: dict[str, str] = {"accept": "application/json"}
+        if content_type:
+            headers["content-type"] = content_type
+        if extra_headers:
+            headers.update(extra_headers)
+
+        if auth:
+            timestamp = str(int(time.time()))
+            canonical = "\n".join(
+                [method.upper(), pathname, timestamp, _sha256_hex(body)]
+            )
+            signature = hmac.new(
+                self.settings.secret.encode("utf-8"),
+                canonical.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            headers["x-shadow-timestamp"] = timestamp
+            headers["x-shadow-signature"] = signature
+
+        request = urllib.request.Request(
+            url,
+            data=body if method.upper() not in {"GET", "HEAD"} else None,
+            headers=headers,
+            method=method.upper(),
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                raw = response.read()
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            status = exc.code
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # The URL is safe to name (it holds no secret); the exception may
+            # carry a reason, never a credential.
+            raise CloudflareError(
+                f"Cloudflare Worker at {self._base} is unreachable "
+                f"({exc.__class__.__name__}). The package is kept for retry."
+            ) from None
+
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CloudflareError(
+                f"Cloudflare Worker returned an unreadable response (HTTP {status})."
+            ) from None
+        if not isinstance(payload, dict):
+            raise CloudflareError(
+                f"Cloudflare Worker returned an invalid response (HTTP {status})."
+            )
+        return status, payload
+
+
+def package_payload(package: Any) -> dict[str, Any]:
+    """Serialize a ``PublishingPackage`` for the Worker.
+
+    Only the fields the Worker needs are sent; the platform database remains
+    the source of truth for the lifecycle.
+    """
+
+    return {
+        "channel": {
+            "id": package.channel_id,
+            "slug": package.channel_slug,
+            "name": package.channel_name,
+        },
+        "package": {
+            "package_id": package.package_id,
+            "project_id": package.project_id,
+            "publication_id": package.publication_id,
+            "channel_slug": package.channel_slug,
+            "intended_channel": package.intended_channel,
+            "status": package.status,
+            "title": package.title,
+            "description": package.description,
+            "hashtags": list(package.hashtags),
+            "tags": list(package.tags),
+            "category_id": package.category_id,
+            "category_name": package.category_name,
+            "playlist": package.playlist,
+            "recommended_publish_at": (
+                package.recommended_publish_at.isoformat()
+                if package.recommended_publish_at
+                else None
+            ),
+            "sources": list(package.sources),
+            "disclosures": list(package.disclosures),
+            "duration_seconds": package.duration_seconds,
+            "resolution": package.resolution,
+            "video_bytes": package.video_bytes,
+            "thumbnail_bytes": package.thumbnail_bytes,
+            "video_sha256": package.video_sha256,
+            "thumbnail_sha256": package.thumbnail_sha256,
+        },
+        "telegram_text": package.telegram_text(),
+    }
+
+
+def _result(body: dict[str, Any]) -> CloudflareResult:
+    links = body.get("links") or {}
+    return CloudflareResult(
+        status=str(body.get("status") or "UNKNOWN"),
+        parts=body.get("parts") or {},
+        links={key: str(value) for key, value in links.items() if value},
+        attempts=int(body.get("attempts") or 0),
+        error=body.get("error"),
+        duplicate=bool(body.get("duplicate")),
+        delivered_at=body.get("delivered_at"),
+        published_to_youtube=bool(body.get("published_to_youtube")),
+    )
