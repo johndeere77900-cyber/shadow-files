@@ -93,7 +93,6 @@ jobs:
           python3 - <<'PY'
           import os
           import re
-          import sys
 
           def require(name, value, *, max_len=4000, pattern=None):
               if not value or not str(value).strip():
@@ -121,7 +120,34 @@ jobs:
           if conversation_id != expected:
               raise SystemExit("conversation_id does not match chat_id/user_id")
 
+          # Never treat message content as a command: it is data only.
+          if "\x00" in message:
+              raise SystemExit("message contains NUL")
+
           print("inputs validated")
+          PY
+
+      - name: Authorize request (fail closed)
+        env:
+          CHAT_ID: ${{ inputs.chat_id }}
+          USER_ID: ${{ inputs.user_id }}
+          AUTHORIZED_CHAT_ID: ${{ secrets.SHADOW_TELEGRAM_AUTHORIZED_CHAT_ID }}
+          AUTHORIZED_USER_ID: ${{ secrets.SHADOW_TELEGRAM_AUTHORIZED_USER_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          chat = (os.environ.get("CHAT_ID") or "").strip()
+          user = (os.environ.get("USER_ID") or "").strip()
+          allowed_chats = [c.strip() for c in (os.environ.get("AUTHORIZED_CHAT_ID") or "").split(",") if c.strip()]
+          allowed_users = [u.strip() for u in (os.environ.get("AUTHORIZED_USER_ID") or "").split(",") if u.strip()]
+          if not allowed_chats or not allowed_users:
+              raise SystemExit("authorization configuration unavailable; refusing to run")
+          if chat not in allowed_chats:
+              raise SystemExit("chat is not authorized")
+          if user not in allowed_users:
+              raise SystemExit("user is not authorized")
+          print("request authorized")
           PY
 
       - name: Run production
@@ -144,6 +170,7 @@ jobs:
         if: failure()
         env:
           REQUEST_ID: ${{ inputs.request_id }}
+          TELEGRAM_UPDATE_ID: ${{ inputs.telegram_update_id }}
           CHAT_ID: ${{ inputs.chat_id }}
           USER_ID: ${{ inputs.user_id }}
           CONVERSATION_ID: ${{ inputs.conversation_id }}
@@ -161,10 +188,14 @@ jobs:
           base = os.environ["CALLBACK_URL"].rstrip("/")
           secret = os.environ["CALLBACK_SECRET"]
           body = {
+              "event": "failed",
               "request_id": os.environ["REQUEST_ID"],
-              "status": "FAILED",
+              "telegram_update_id": os.environ.get("TELEGRAM_UPDATE_ID") or "",
+              "conversation_id": os.environ["CONVERSATION_ID"],
+              "chat_id": os.environ["CHAT_ID"],
+              "user_id": os.environ["USER_ID"],
               "detail": "workflow failed",
-              "run_url": os.environ["RUN_URL"],
+              "result": {"run_url": os.environ["RUN_URL"]},
           }
           data = json.dumps(body, sort_keys=True).encode()
           ts = str(int(time.time()))

@@ -1874,6 +1874,43 @@ async function verifyCallback(request, env, bodyBytes) {
   }
 }
 
+const PRODUCTION_EVENTS = new Set(['progress', 'completed', 'failed']);
+
+function productionStateKey(requestId) {
+  return `production/${requestId}.json`;
+}
+
+async function readProductionState(env, requestId) {
+  if (!env.PUBLISHING_BUCKET) return null;
+  const object = await env.PUBLISHING_BUCKET.get(productionStateKey(requestId));
+  if (!object) return null;
+  try {
+    return JSON.parse(await object.text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeProductionState(env, requestId, state) {
+  if (!env.PUBLISHING_BUCKET) return;
+  state.updated_at = new Date().toISOString();
+  await env.PUBLISHING_BUCKET.put(
+    productionStateKey(requestId),
+    JSON.stringify(state, null, 2),
+    {
+      httpMetadata: { contentType: 'application/json' },
+      customMetadata: { request_id: requestId, status: state.status || 'unknown' },
+    },
+  );
+}
+
+async function verifyProductionPackage(env, channel, packageId) {
+  if (!channel || !packageId) return false;
+  if (!env.PUBLISHING_BUCKET) return false;
+  const object = await env.PUBLISHING_BUCKET.get(metadataKey(channel, packageId));
+  return Boolean(object);
+}
+
 async function handleProductionCallback(request, env, bodyBytes) {
   await verifyCallback(request, env, bodyBytes);
   let body;
@@ -1882,32 +1919,101 @@ async function handleProductionCallback(request, env, bodyBytes) {
   } catch {
     throw new HttpError(400, 'invalid_json');
   }
+
+  const event = typeof body?.event === 'string' ? body.event.trim().toLowerCase() : '';
+  if (!PRODUCTION_EVENTS.has(event)) {
+    throw new HttpError(400, 'invalid_event');
+  }
   const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
   if (!requestId) throw new HttpError(400, 'missing_request_id');
-  const status = typeof body?.status === 'string' ? body.status : 'UNKNOWN';
+
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
+  const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
+  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id.trim() : '';
   const detail = typeof body?.detail === 'string' ? body.detail.slice(0, 500) : '';
-  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id : '';
-  const chatId = typeof body?.chat_id === 'string' ? body.chat_id : String(env.TELEGRAM_CHAT_ID || '');
 
-  const seen = processedCallbacks(env);
-  if (seen.has(requestId)) {
-    return json({ ok: true, duplicate: true, request_id: requestId });
+  // Identity validation and authorization.
+  if (conversationId && chatId && userId && conversationId !== `telegram:${chatId}:${userId}`) {
+    throw new HttpError(400, 'invalid_conversation_id');
+  }
+  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+  if (expectedChatId && chatId && chatId !== expectedChatId) {
+    throw new HttpError(403, 'unauthorized_chat');
   }
 
-  // Notify Telegram (best effort, no secrets in text).
-  try {
-    const text = status === 'OK'
-      ? `Production complete. Review package is ready (request ${requestId}).\n${detail}`.trim()
-      : `Production failed (request ${requestId}).\n${detail}`.trim();
-    if (text) {
-      await telegramCall(env, 'sendMessage', { chat_id: chatId, text: text.slice(0, 4000) });
+  const result = body?.result && typeof body.result === 'object' ? body.result : {};
+  const progress = body?.progress && typeof body.progress === 'object' ? body.progress : null;
+
+  // Completion must be verified before it can be recorded as complete.
+  if (event === 'completed') {
+    if (result.verified !== true) {
+      throw new HttpError(422, 'package_not_verified');
     }
-  } catch {
-    // Notification failure must not fail the callback.
+    if (result.package_id && result.channel) {
+      const exists = await verifyProductionPackage(env, String(result.channel), String(result.package_id));
+      if (!exists) {
+        throw new HttpError(422, 'package_not_found');
+      }
+    }
   }
 
-  seen.add(requestId);
-  return json({ ok: true, accepted: true, request_id: requestId, status });
+  // Durable, idempotent event record.
+  const bodyHash = await sha256Hex(bodyBytes);
+  const eventKey = `${event}:${bodyHash}`;
+  const seen = processedCallbacks(env);
+  if (seen.has(eventKey)) {
+    return json({ ok: true, duplicate: true, event, request_id: requestId });
+  }
+  let state = await readProductionState(env, requestId);
+  if (!state) {
+    state = { request_id: requestId, status: 'unknown', events: [] };
+  }
+  state.events = Array.isArray(state.events) ? state.events : [];
+  const duplicate = state.events.some((entry) => entry && entry.key === eventKey);
+  if (duplicate) {
+    seen.add(eventKey);
+    return json({ ok: true, duplicate: true, event, request_id: requestId });
+  }
+  state.events.push({
+    key: eventKey,
+    event,
+    at: new Date().toISOString(),
+    detail,
+  });
+  if (state.events.length > 200) {
+    state.events = state.events.slice(-100);
+  }
+  if (event === 'completed') state.status = 'completed';
+  else if (event === 'failed') state.status = 'failed';
+  else if (state.status === 'unknown') state.status = 'progress';
+  if (result && Object.keys(result).length) {
+    state.result = result;
+  }
+  await writeProductionState(env, requestId, state);
+  seen.add(eventKey);
+
+  // Notify Telegram for terminal events only (best effort; no secrets).
+  if (event === 'completed' || event === 'failed') {
+    try {
+      const title =
+        event === 'completed'
+          ? `Production complete. Review package is ready (request ${requestId}).`
+          : `Production failed (request ${requestId}).`;
+      const text = [title, detail].filter(Boolean).join('\n').slice(0, 4000);
+      await telegramCall(env, 'sendMessage', { chat_id: chatId || expectedChatId, text });
+    } catch {
+      // Notification failure must not fail the callback.
+    }
+  }
+
+  return json({
+    ok: true,
+    accepted: true,
+    event,
+    request_id: requestId,
+    status: state.status,
+    progress: progress || undefined,
+  });
 }
 
 async function handleProductionDispatch(request, env, bodyBytes) {
@@ -1934,6 +2040,22 @@ async function handleProductionDispatch(request, env, bodyBytes) {
   if (operation !== 'produce' && operation !== 'status') throw new HttpError(400, 'invalid_operation');
   if (conversationId && conversationId !== `telegram:${chatId}:${userId}`) {
     throw new HttpError(400, 'invalid_conversation_id');
+  }
+
+  // Fail closed on authorization: the Worker must know the owner chat.
+  const authorizedChatId = String(env.TELEGRAM_CHAT_ID || '').trim();
+  if (!authorizedChatId) {
+    throw new HttpError(503, 'authorization_not_configured');
+  }
+  if (chatId !== authorizedChatId) {
+    throw new HttpError(403, 'unauthorized_chat');
+  }
+  const authorizedUserId = String(env.TELEGRAM_AUTHORIZED_USER_ID || '').trim();
+  if (authorizedUserId) {
+    const allowed = authorizedUserId.split(',').map((value) => value.trim()).filter(Boolean);
+    if (!allowed.includes(userId)) {
+      throw new HttpError(403, 'unauthorized_user');
+    }
   }
 
   const inputs = {

@@ -94,7 +94,22 @@ def _resolve_channel(services: PlatformServices) -> ChannelScope:
     return services.channels.scope(target.channel_id)
 
 
-def _callback(inputs: dict[str, str], status: str, detail: str, result: dict[str, Any] | None = None) -> None:
+def _callback(
+    inputs: dict[str, str],
+    event: str,
+    detail: str,
+    result: dict[str, Any] | None = None,
+    progress: dict[str, Any] | None = None,
+) -> None:
+    """Send one authenticated production callback event.
+
+    Contract (agreed with the Cloudflare ``shadow-files`` Worker):
+      POST /v1/production/callback
+      event = "progress" | "completed" | "failed"
+      HMAC-SHA256 over ``POST\n/v1/production/callback\n<ts>\n<sha256(body)>``
+    """
+    if event not in {"progress", "completed", "failed"}:
+        raise ValueError(f"invalid callback event: {event}")
     callback_url = _env("CALLBACK_URL")
     callback_secret = _env("CALLBACK_SECRET")
     if not callback_url or not callback_secret:
@@ -103,13 +118,16 @@ def _callback(inputs: dict[str, str], status: str, detail: str, result: dict[str
     base = callback_url.rstrip("/")
     pathname = "/v1/production/callback"
     body_obj: dict[str, Any] = {
+        "event": event,
         "request_id": inputs["request_id"],
-        "status": status,
-        "detail": detail,
+        "telegram_update_id": inputs.get("update_id", ""),
         "conversation_id": inputs["conversation_id"],
         "chat_id": inputs["chat_id"],
         "user_id": inputs["user_id"],
+        "detail": detail,
     }
+    if progress:
+        body_obj["progress"] = progress
     if result:
         body_obj["result"] = result
     data = json.dumps(body_obj, sort_keys=True).encode("utf-8")
@@ -142,7 +160,7 @@ def main() -> int:
 
     if inputs["operation"] == "status":
         print("status operation: no production run")
-        _callback(inputs, "OK", "status check")
+        _callback(inputs, "completed", "status check", {"verified": False})
         return 0
 
     # Build services.
@@ -150,6 +168,8 @@ def main() -> int:
     config = PlatformConfig.from_env()
     services = PlatformServices.build(config)
     scope = _resolve_channel(services)
+    channel = services.channels.get(scope.channel_id)
+    channel_slug = channel.slug
     orchestrator = Orchestrator(services)
 
     # Durable job record (idempotent by request_id).
@@ -169,7 +189,12 @@ def main() -> int:
 
     if job.status in {SUCCEEDED}:
         print("job already succeeded; skipping")
-        _callback(inputs, "OK", "already completed", {"job_id": job.job_id})
+        _callback(
+            inputs,
+            "completed",
+            "already completed",
+            {"job_id": job.job_id, "channel": channel_slug, "verified": True},
+        )
         return 0
 
     # Create a content project for this request.
@@ -190,6 +215,14 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"lease warning: {exc}")
 
+    _callback(
+        inputs,
+        "progress",
+        "production started",
+        {"job_id": job.job_id, "project_id": project_id, "channel": channel_slug},
+        progress={"stage": "production", "percent": 10},
+    )
+
     package_id = None
     package_status = None
     try:
@@ -205,29 +238,35 @@ def main() -> int:
         if run.package_status:
             package_status = run.package_status
         ok = bool(run.ok)
+        # A review package is verified only when it was durably prepared.
+        verified = bool(package_id)
         detail = "production complete" if ok else "production failed"
         result = {
             "job_id": job.job_id,
             "project_id": project_id,
             "package_id": package_id,
             "package_status": package_status,
+            "channel": channel_slug,
+            "verified": verified,
             "ok": ok,
         }
-        if ok:
+        if ok and verified:
             try:
                 job_queue.complete(job.job_id, worker_id, result=result)
             except Exception as exc:  # noqa: BLE001
                 print(f"complete warning: {exc}")
-            _callback(inputs, "OK", detail, result)
-            # Notify that review package is ready (Cloudflare sends Telegram).
+            _callback(inputs, "completed", detail, result)
+            # A review package is ready; nothing has been published.
             print(json.dumps(result, sort_keys=True))
             return 0
         else:
+            reason = detail if not ok else "production finished without a verified package"
             try:
-                job_queue.fail(job.job_id, worker_id, detail)
+                job_queue.fail(job.job_id, worker_id, reason)
             except Exception as exc:  # noqa: BLE001
                 print(f"fail warning: {exc}")
-            _callback(inputs, "FAILED", detail, result)
+            result["detail"] = reason
+            _callback(inputs, "failed", reason, result)
             return 1
     except Exception as exc:  # noqa: BLE001
         err = str(exc)[:500]
@@ -236,7 +275,7 @@ def main() -> int:
             job_queue.fail(job.job_id, worker_id, err)
         except Exception:
             pass
-        _callback(inputs, "FAILED", err, {"job_id": job.job_id, "project_id": project_id})
+        _callback(inputs, "failed", err, {"job_id": job.job_id, "project_id": project_id, "channel": channel_slug, "verified": False})
         return 1
 
 

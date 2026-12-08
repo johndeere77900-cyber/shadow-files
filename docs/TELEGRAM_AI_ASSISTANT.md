@@ -81,8 +81,45 @@ authenticated callback `POST /v1/production/callback`.
 Inputs: `request_id`, `telegram_update_id`, `chat_id`, `user_id`,
 `conversation_id`, `message`, `operation`.
 
-Concurrency is keyed by `request_id`. Autonomous publishing remains
-false throughout; completion means a review package is ready.
+Concurrency is keyed by `request_id`. The workflow fails closed unless
+`SHADOW_TELEGRAM_AUTHORIZED_CHAT_ID` and `SHADOW_TELEGRAM_AUTHORIZED_USER_ID`
+are configured and the request identity matches. Message content is data
+only, never a shell command.
+
+### Callback contract
+
+`POST /v1/production/callback` (HMAC-SHA256 over
+`POST\n/v1/production/callback\n<ts>\n<sha256(body)>`, timestamp in unix
+seconds, 300-second replay window). Event types: `progress`, `completed`,
+`failed`.
+
+```json
+{
+  "event": "completed",
+  "request_id": "...",
+  "telegram_update_id": "...",
+  "conversation_id": "telegram:<chat_id>:<user_id>",
+  "chat_id": "...",
+  "user_id": "...",
+  "detail": "...",
+  "progress": {"stage": "production", "percent": 10},
+  "result": {
+    "job_id": "...",
+    "project_id": "...",
+    "package_id": "...",
+    "package_status": "MANUAL_PUBLICATION_PENDING",
+    "channel": "shadow-files",
+    "verified": true
+  }
+}
+```
+
+The Worker stores events durably under `production/<request_id>.json` and
+returns `duplicate: true` for a repeated event. A `completed` event is
+rejected unless `result.verified` is true and the stored package metadata
+exists. Only `completed`/`failed` notify Telegram; no signed tokens are
+logged. Autonomous publishing remains false throughout; completion means a
+review package is ready.
 
 ## Authoritative production path
 
