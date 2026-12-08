@@ -88,6 +88,14 @@ class PlatformConfig:
     cloudflare_publishing_secret: str | None = field(default=None, repr=False)
     cloudflare_link_ttl_seconds: int = DEFAULT_CLOUDFLARE_LINK_TTL_SECONDS
 
+    # Optional Cloudflare AI service used by the Telegram assistant.
+    ai_service_url: str | None = None
+    ai_service_secret: str | None = field(default=None, repr=False)
+    ai_service_timeout_seconds: int = 30
+    ai_max_history_turns: int = 12
+    ai_max_message_chars: int = 4000
+    ai_max_response_chars: int = 12000
+
     @property
     def publishing_mode(self) -> str:
         """'autonomous' or 'manual', derived from the single feature flag."""
@@ -168,6 +176,24 @@ class PlatformConfig:
                 "SHADOW_CLOUDFLARE_LINK_TTL_SECONDS",
                 DEFAULT_CLOUDFLARE_LINK_TTL_SECONDS,
             ),
+            ai_service_url=(
+                os.getenv("SHADOW_AI_SERVICE_URL")
+                or os.getenv("SHADOW_CLOUDFLARE_AI_URL")
+                or os.getenv("SHADOW_AI_URL")
+                or None
+            ),
+            ai_service_secret=(
+                os.getenv("SHADOW_AI_SERVICE_SECRET")
+                or os.getenv("SHADOW_CLOUDFLARE_AI_SECRET")
+                or os.getenv("SHADOW_AI_SECRET")
+                or None
+            ),
+            ai_service_timeout_seconds=_int(
+                "SHADOW_AI_TIMEOUT_SECONDS", 30
+            ),
+            ai_max_history_turns=_int("SHADOW_AI_MAX_HISTORY_TURNS", 12),
+            ai_max_message_chars=_int("SHADOW_AI_MAX_MESSAGE_CHARS", 4000),
+            ai_max_response_chars=_int("SHADOW_AI_MAX_RESPONSE_CHARS", 12000),
         )
 
     def ensure_directories(self) -> None:
