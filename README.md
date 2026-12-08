@@ -47,8 +47,17 @@ python -m venv .venv
 | Dashboard | `dashboard.py` |
 | Capability detection | `capabilities.py` |
 
+The long-term platform identity is **Odessa**, the autonomous media intelligence
+and production platform that operates every channel (Shadow Files, Football
+Odessa and future approved channels). The full vision, implemented/planned
+boundaries and roadmap are in
+[Odessa master architecture and roadmap](docs/ODESSA_MASTER_ARCHITECTURE.md).
+
 Documentation:
 
+- [Odessa master architecture and roadmap](docs/ODESSA_MASTER_ARCHITECTURE.md)
+- [YouTube OAuth setup](docs/YOUTUBE_OAUTH_SETUP.md)
+- [Production demonstration](docs/PRODUCTION_DEMO.md)
 - [Repository audit](docs/AUDIT.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Operations and recovery](docs/OPERATIONS.md)

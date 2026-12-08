@@ -32,6 +32,16 @@ python -m shadow_platform publish approve --channel shadow-files --publication <
 python -m shadow_platform publish upload  --channel shadow-files --publication <ID> --privacy private
 ```
 
+## Connecting a channel to YouTube (once per channel)
+
+```bash
+python -m shadow_platform connect youtube --channel shadow-files --identity-scope
+python -m shadow_platform connect youtube --channel shadow-files --action status
+```
+
+Credentials are written to `credentials/<slug>/youtube.json` (mode 600,
+git-ignored). See [`YOUTUBE_OAUTH_SETUP.md`](YOUTUBE_OAUTH_SETUP.md).
+
 ## Dashboard
 
 ```bash

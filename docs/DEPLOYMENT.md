@@ -73,4 +73,7 @@ Never commit credentials. Provide at runtime:
 
 YouTube credentials are **files**, not environment variables:
 `credentials/<channel-slug>/youtube.json` with `client_id`, `client_secret`,
-`refresh_token`. The file is written with mode 600 and is git-ignored.
+`refresh_token` (plus granted scopes and the channel identity). The file is
+written with mode 600 and is git-ignored. Create it with the local OAuth flow —
+`python -m shadow_platform connect youtube --channel <slug>` — and never by
+pasting a token into a file by hand. Runbook: [`YOUTUBE_OAUTH_SETUP.md`](YOUTUBE_OAUTH_SETUP.md).
