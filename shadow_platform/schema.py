@@ -352,6 +352,65 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON analytics_metrics(channel_id, metric, collected_at);
         """,
     ),
+    (
+        5,
+        """
+        -- Manual publishing mode: one durable publishing package per
+        -- channel and project, delivered to Telegram and published by a
+        -- human. Additive only; the publications table is untouched.
+        CREATE TABLE IF NOT EXISTS publishing_packages (
+            package_id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            publication_id TEXT NOT NULL,
+            render_id TEXT,
+            status TEXT NOT NULL,
+            channel_slug TEXT NOT NULL,
+            channel_name TEXT NOT NULL,
+            intended_channel TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            hashtags TEXT NOT NULL DEFAULT '[]',
+            tags TEXT NOT NULL DEFAULT '[]',
+            category_id TEXT NOT NULL DEFAULT '',
+            category_name TEXT NOT NULL DEFAULT '',
+            playlist TEXT NOT NULL DEFAULT '',
+            recommended_publish_at TEXT,
+            sources TEXT NOT NULL DEFAULT '[]',
+            disclosures TEXT NOT NULL DEFAULT '[]',
+            duration_seconds REAL,
+            width INTEGER,
+            height INTEGER,
+            video_path TEXT NOT NULL DEFAULT '',
+            thumbnail_path TEXT,
+            video_bytes INTEGER,
+            thumbnail_bytes INTEGER,
+            video_sha256 TEXT,
+            thumbnail_sha256 TEXT,
+            delivery_method TEXT,
+            delivery_links TEXT NOT NULL DEFAULT '[]',
+            video_message_id INTEGER,
+            thumbnail_photo_message_id INTEGER,
+            thumbnail_document_message_id INTEGER,
+            text_message_ids TEXT NOT NULL DEFAULT '[]',
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
+            delivered_at TEXT,
+            manual_published_at TEXT,
+            youtube_url TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (channel_id) REFERENCES channels(channel_id)
+                ON DELETE CASCADE,
+            UNIQUE (channel_id, project_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_publishing_packages_channel
+            ON publishing_packages(channel_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_publishing_packages_status
+            ON publishing_packages(status);
+        """,
+    ),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

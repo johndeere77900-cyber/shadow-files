@@ -64,6 +64,9 @@ class PlatformTestCase(unittest.TestCase):
             tts_voice_model=None,
             whisper_model=None,
             dashboard_token=None,
+            # this suite covers the approved path: an autonomous upload is
+            # attempted, and refused only because no credential exists
+            autonomous_publishing_enabled=True,
         )
         self.services = PlatformServices.build(config)
         self.channels = self.services.channels

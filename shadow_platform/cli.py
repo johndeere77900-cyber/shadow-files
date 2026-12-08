@@ -256,6 +256,86 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_package(args: argparse.Namespace) -> int:
+    from shadow_platform.errors import PlatformError
+    from shadow_platform.manual_publishing import (
+        MANUAL_PUBLICATION_PENDING,
+        MANUALLY_PUBLISHED,
+        TELEGRAM_DELIVERED,
+        TELEGRAM_DELIVERY_FAILED,
+        TELEGRAM_DELIVERY_PENDING,
+    )
+
+    services = _services(args)
+    scope = services.scope(args.channel)
+    try:
+        if args.action == "list":
+            _print(
+                [
+                    package.summary()
+                    for package in services.packages.list_packages(scope)
+                ]
+            )
+            return 0
+
+        if args.action == "build":
+            publication_id = args.publication
+            if not publication_id:
+                publications = services.publications.list_publications(
+                    scope, limit=1
+                )
+                if not publications:
+                    print(
+                        "This channel has no publication to package. Run "
+                        "`produce` first or pass --publication.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                publication_id = publications[0].publication_id
+            package = services.packages.prepare(scope, publication_id)
+        else:
+            if not args.package:
+                print(
+                    f"--package is required for --action {args.action}.",
+                    file=sys.stderr,
+                )
+                return 2
+            if args.action == "deliver" or args.action == "retry":
+                package = services.packages.deliver(
+                    scope, args.package, force=args.force
+                )
+            elif args.action == "status":
+                package = services.packages.get(scope, args.package)
+            else:  # mark-published
+                package = services.packages.mark_published(
+                    scope,
+                    args.package,
+                    actor=args.actor,
+                    youtube_url=args.youtube_url,
+                    note=args.note,
+                )
+    except PlatformError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        services.connection.close()
+
+    _print(package.as_dict())
+    if package.status == TELEGRAM_DELIVERY_FAILED:
+        print(f"Delivery failed: {package.error}", file=sys.stderr)
+        return 2
+    if package.status == TELEGRAM_DELIVERY_PENDING:
+        print(f"Delivery pending: {package.error}", file=sys.stderr)
+        return 1
+    if package.status in {
+        TELEGRAM_DELIVERED,
+        MANUAL_PUBLICATION_PENDING,
+        MANUALLY_PUBLISHED,
+    }:
+        return 0
+    return 0
+
+
 def _oauth_client_config(args: argparse.Namespace):
     from shadow_platform import oauth
 
@@ -474,6 +554,25 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--role", default="owner")
     sub.add_argument("--privacy", default="private", choices=["private", "unlisted", "public"])
     sub.set_defaults(func=cmd_publish)
+
+    sub = subparsers.add_parser(
+        "package",
+        help="build, deliver, retry or record a manual publishing package",
+    )
+    sub.add_argument("--channel", required=True)
+    sub.add_argument(
+        "--action",
+        choices=["build", "deliver", "retry", "status", "list", "mark-published"],
+        default="status",
+        help="build a package, deliver/retry it, or record the manual result",
+    )
+    sub.add_argument("--package", help="package id")
+    sub.add_argument("--publication", help="publication id (default: latest)")
+    sub.add_argument("--actor", default="cli")
+    sub.add_argument("--youtube-url", help="URL of the manually published video")
+    sub.add_argument("--note", default="")
+    sub.add_argument("--force", action="store_true", help="resend even if delivered")
+    sub.set_defaults(func=cmd_package)
 
     sub = subparsers.add_parser(
         "connect", help="connect a channel to a publishing platform (OAuth)"
