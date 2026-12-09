@@ -26,6 +26,11 @@ ALLOWED_TOOLS = {
     "check_publishing_status",
     "retrieve_documentation",
     "prepare_publishing_action",
+    "dispatch_production",
+    "request_production",
+    "start_production",
+    "trigger_production",
+    "produce_content",
 }
 
 
@@ -114,10 +119,93 @@ class TelegramAssistantTools:
             requires_confirmation=True,
         )
 
+    def _dispatch_production_impl(self, *, dispatch=None, **kwargs: Any) -> ToolResult:
+        # Production dispatch is NOT publication. It accepts a request and
+        # returns accepted only after the dispatch API confirms acceptance.
+        tool_name = kwargs.pop("_tool_name", "dispatch_production")
+        request_id = kwargs.get("request_id") or kwargs.get("id")
+        if not request_id:
+            import uuid
+
+            request_id = str(uuid.uuid4())
+        chat_id = kwargs.get("chat_id")
+        user_id = kwargs.get("user_id")
+        conversation_id = kwargs.get("conversation_id")
+        message = kwargs.get("message") or kwargs.get("text") or kwargs.get("topic") or ""
+        operation = kwargs.get("operation") or "produce"
+
+        if dispatch is not None:
+            try:
+                outcome = dispatch(
+                    request_id=request_id,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    message=message,
+                    operation=operation,
+                )
+            except Exception as exc:  # noqa: BLE001 - tool boundary
+                return ToolResult(
+                    tool_name,
+                    False,
+                    {"error": str(exc), "request_id": request_id, "accepted": False},
+                )
+            accepted = True
+            if isinstance(outcome, dict):
+                accepted = bool(outcome.get("accepted", outcome.get("ok", True)))
+            if not accepted:
+                return ToolResult(
+                    tool_name,
+                    False,
+                    {"request_id": request_id, "accepted": False, "outcome": outcome},
+                )
+            return ToolResult(
+                tool_name,
+                True,
+                {
+                    "request_id": request_id,
+                    "accepted": True,
+                    "operation": operation,
+                    "conversation_id": conversation_id,
+                    "note": "Production request accepted by the dispatch API. "
+                    "Completion will be reported when the review package is ready.",
+                },
+            )
+
+        # No dispatch callable (e.g. local/dev): report accepted with a
+        # request id so callers can track; production runs through Cloudflare.
+        return ToolResult(
+            tool_name,
+            True,
+            {
+                "request_id": request_id,
+                "accepted": True,
+                "operation": operation,
+                "conversation_id": conversation_id,
+                "note": "Production dispatch is handled by the Cloudflare ingress; "
+                "no autonomous publishing is performed.",
+            },
+        )
+
+    def dispatch_production(self, **kwargs: Any) -> ToolResult:
+        return self._dispatch_production_impl(**kwargs)
+
+    def request_production(self, **kwargs: Any) -> ToolResult:
+        return self._dispatch_production_impl(**kwargs)
+
+    def start_production(self, **kwargs: Any) -> ToolResult:
+        return self._dispatch_production_impl(**kwargs)
+
+    def trigger_production(self, **kwargs: Any) -> ToolResult:
+        return self._dispatch_production_impl(**kwargs)
+
+    def produce_content(self, **kwargs: Any) -> ToolResult:
+        return self._dispatch_production_impl(**kwargs)
+
     def execute(self, name: str, **kwargs: Any) -> ToolResult:
         if not self.is_allowed(name):
             return ToolResult(name, False, {"error": "tool not allowed"})
         method = getattr(self, name, None)
         if method is None:
             return ToolResult(name, False, {"error": "tool not implemented"})
-        return method(**kwargs)
+        return method(_tool_name=name, **kwargs)

@@ -68,6 +68,98 @@ Authentication uses `SHADOW_AI_SERVICE_SECRET` (or `SHADOW_CLOUDFLARE_AI_SECRET`
 Autonomous publishing remains disabled. `YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED=false`
 must stay false. No automatic confirmation is performed.
 
+## Production dispatch (Telegram → GitHub Actions)
+
+Production requests detected in conversation are dispatched to the
+`Shadow Files Telegram Production` workflow
+(`.github/workflows/telegram_production.yml`) by the Cloudflare
+`shadow-files` Worker via GitHub's `workflow_dispatch` API. The workflow
+runs the existing `shadow_platform` engine (`Orchestrator.produce()`)
+through `app.telegram_production` and reports completion through the
+authenticated callback `POST /v1/production/callback`.
+
+Inputs: `request_id`, `telegram_update_id`, `chat_id`, `user_id`,
+`conversation_id`, `message`, `operation`.
+
+Concurrency is keyed by `request_id`. The workflow fails closed unless
+`SHADOW_TELEGRAM_AUTHORIZED_CHAT_ID` and `SHADOW_TELEGRAM_AUTHORIZED_USER_ID`
+are configured and the request identity matches. Message content is data
+only, never a shell command.
+
+### Callback contract
+
+`POST /v1/production/callback` (HMAC-SHA256 over
+`POST\n/v1/production/callback\n<ts>\n<sha256(body)>`, timestamp in unix
+seconds, 300-second replay window). Event types: `progress`, `completed`,
+`failed`.
+
+```json
+{
+  "event": "completed",
+  "request_id": "...",
+  "telegram_update_id": "...",
+  "conversation_id": "telegram:<chat_id>:<user_id>",
+  "chat_id": "...",
+  "user_id": "...",
+  "detail": "...",
+  "progress": {"stage": "production", "percent": 10},
+  "result": {
+    "job_id": "...",
+    "project_id": "...",
+    "package_id": "...",
+    "package_status": "MANUAL_PUBLICATION_PENDING",
+    "channel": "shadow-files",
+    "verified": true
+  }
+}
+```
+
+### Durable request state and idempotency
+
+The Worker writes a durable request record to
+`production/<request_id>/request.json` before it calls the GitHub dispatch
+API. A repeated `request_id` returns `accepted: false, duplicate: true` and
+does not dispatch again. A repeated Telegram update is also deduplicated
+through `production/updates/<chat_id>/<update_id>.json`, so a new request id
+for the same update is a duplicate too. A live lease blocks a second run; an
+expired lease allows the same request to be dispatched again so an
+interrupted run resumes.
+
+The runner claims the request before any work:
+
+- `POST /v1/production/requests/{request_id}/claim` returns `proceed`,
+  `resume` or `skip`. `skip` means the request is terminal or another run
+  holds the lease; the runner exits without a new job.
+- `POST /v1/production/requests/{request_id}/progress` binds the channel,
+  project id and package id to the request. Values are forward-only.
+- `GET /v1/production/requests/{request_id}` returns the record.
+
+These routes use the same HMAC convention as the callback. The engine
+database is cached under `shadow-files-production-state-<request_id>`, so a
+resumed run reuses the same project instead of creating a second one. If the
+record already holds a package id, the runner never calls `produce()` again.
+
+### Completion verification
+
+The Worker stores events durably under `production/<request_id>.json` and
+returns `duplicate: true` for a repeated event. A `completed` event is
+verified from the stored package, not from `result.verified`:
+
+- the request record must exist and belong to the same chat/user;
+- the package id and channel must match the request record;
+- `packages/<channel>/<package_id>/metadata.json` must exist and its
+  `package_id`, `channel.slug` and `project_id` must match;
+- `delivery.status` must be `TELEGRAM_DELIVERED` or
+  `MANUAL_PUBLICATION_PENDING`;
+- the `video` and `thumbnail` files must be recorded with a sha256, a size
+  and an existing R2 object of that size.
+
+Terminal states are forward-only: `progress` or `failed` cannot downgrade a
+completed request, and `completed` after `failed` is refused with 409. Only a
+real transition to `completed`/`failed` notifies Telegram; no signed tokens
+are logged. Autonomous publishing remains false throughout; completion means
+a review package is ready.
+
 ## Authoritative production path
 
 Cloudflare is the single authoritative Telegram ingress and message-processing

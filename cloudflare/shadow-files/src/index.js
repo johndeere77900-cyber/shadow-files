@@ -1789,6 +1789,731 @@ async function sendRetentionWarning(env, metadata, level, ageDays) {
   }
 }
 
+/* ------------------------------------------------------- production dispatch */
+
+function githubSettings(env) {
+  const owner = (env.GITHUB_OWNER || '').trim();
+  const repo = (env.GITHUB_REPO || '').trim();
+  const token = (env.GITHUB_TOKEN || '').trim();
+  const workflow = (env.GITHUB_WORKFLOW || 'telegram_production.yml').trim();
+  const ref = (env.GITHUB_REF || 'main').trim();
+  return { owner, repo, token, workflow, ref };
+}
+
+async function dispatchProductionWorkflow(env, inputs) {
+  const { owner, repo, token, workflow, ref } = githubSettings(env);
+  if (!owner || !repo || !token) {
+    throw new HttpError(503, 'github_dispatch_not_configured');
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+  const body = JSON.stringify({ ref, inputs });
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+        'User-Agent': 'shadow-files-worker',
+      },
+      body,
+    });
+  } catch {
+    throw new HttpError(502, 'github_dispatch_unreachable');
+  }
+  if (response.status === 204) {
+    return { accepted: true };
+  }
+  let detail = '';
+  try {
+    const payload = await response.json();
+    detail = typeof payload?.message === 'string' ? payload.message.slice(0, 200) : '';
+  } catch {
+    detail = '';
+  }
+  throw new HttpError(502, 'github_dispatch_failed', { github_status: response.status, detail });
+}
+
+const PRODUCTION_CALLBACK_DEDUP_BY_ENV = new WeakMap();
+
+function processedCallbacks(env) {
+  let set = PRODUCTION_CALLBACK_DEDUP_BY_ENV.get(env);
+  if (!set) {
+    set = new Set();
+    PRODUCTION_CALLBACK_DEDUP_BY_ENV.set(env, set);
+  }
+  return set;
+}
+
+function callbackSecret(env) {
+  return (
+    env.SHADOW_CALLBACK_SECRET ||
+    env.SHADOW_WORKER_SECRET ||
+    ''
+  ).trim();
+}
+
+async function verifyCallback(request, env, bodyBytes) {
+  const secret = callbackSecret(env);
+  if (!secret) throw new HttpError(503, 'callback_secret_not_configured');
+  const timestamp = request.headers.get('x-shadow-timestamp');
+  const signature = request.headers.get('x-shadow-signature');
+  if (!timestamp || !signature) throw new HttpError(401, 'missing_signature');
+  const seconds = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(seconds)) throw new HttpError(401, 'invalid_timestamp');
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - seconds) > AUTH_WINDOW_SECONDS) throw new HttpError(401, 'stale_timestamp');
+  const url = new URL(request.url);
+  const bodyHash = await sha256Hex(bodyBytes);
+  const canonical = [request.method.toUpperCase(), url.pathname, timestamp, bodyHash].join('\n');
+  const expected = await hmacHex(secret, canonical);
+  if (!timingSafeEqual(expected, signature.trim().toLowerCase())) {
+    throw new HttpError(401, 'invalid_signature');
+  }
+}
+
+const PRODUCTION_EVENTS = new Set(['progress', 'completed', 'failed']);
+const PRODUCTION_TERMINAL = new Set(['completed', 'failed']);
+const PRODUCTION_REQUEST_LEASE_SECONDS = 95 * 60;
+const PRODUCTION_REVIEW_STATUSES = new Set([
+  'TELEGRAM_DELIVERED',
+  'MANUAL_PUBLICATION_PENDING',
+]);
+
+function productionStateKey(requestId) {
+  return `production/${requestId}.json`;
+}
+
+// Durable request-level state. It is separate from the event log so a claim
+// never competes with a callback for the same object.
+function productionRequestKey(requestId) {
+  return `production/${requestId}/request.json`;
+}
+
+function productionUpdateKey(chatId, updateId) {
+  return `production/updates/${chatId}/${updateId}.json`;
+}
+
+async function readProductionRequest(env, requestId) {
+  if (!env.PUBLISHING_BUCKET) return null;
+  const object = await env.PUBLISHING_BUCKET.get(productionRequestKey(requestId));
+  if (!object) return null;
+  try {
+    return JSON.parse(await object.text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeProductionRequest(env, requestId, state) {
+  if (!env.PUBLISHING_BUCKET) {
+    throw new HttpError(503, 'production_state_unavailable');
+  }
+  state.request_id = requestId;
+  state.updated_at = new Date().toISOString();
+  await env.PUBLISHING_BUCKET.put(
+    productionRequestKey(requestId),
+    JSON.stringify(state, null, 2),
+    {
+      httpMetadata: { contentType: 'application/json' },
+      customMetadata: { request_id: requestId, status: state.status || 'unknown' },
+    },
+  );
+}
+
+function productionLeaseActive(state) {
+  if (!state || !state.lease_expires_at) return false;
+  const expires = new Date(state.lease_expires_at).getTime();
+  return Number.isFinite(expires) && expires > Date.now();
+}
+
+function productionLeaseExpiry(seconds = PRODUCTION_REQUEST_LEASE_SECONDS) {
+  return new Date(Date.now() + seconds * 1000).toISOString();
+}
+
+function runnerIdentity(body) {
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
+  const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
+  const conversationId =
+    typeof body?.conversation_id === 'string' ? body.conversation_id.trim() : '';
+  if (!chatId || !userId || !conversationId) {
+    throw new HttpError(400, 'missing_identity');
+  }
+  if (conversationId !== `telegram:${chatId}:${userId}`) {
+    throw new HttpError(400, 'invalid_conversation_id');
+  }
+  return { chatId, userId, conversationId };
+}
+
+async function readProductionState(env, requestId) {
+  if (!env.PUBLISHING_BUCKET) return null;
+  const object = await env.PUBLISHING_BUCKET.get(productionStateKey(requestId));
+  if (!object) return null;
+  try {
+    return JSON.parse(await object.text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeProductionState(env, requestId, state) {
+  if (!env.PUBLISHING_BUCKET) return;
+  state.updated_at = new Date().toISOString();
+  await env.PUBLISHING_BUCKET.put(
+    productionStateKey(requestId),
+    JSON.stringify(state, null, 2),
+    {
+      httpMetadata: { contentType: 'application/json' },
+      customMetadata: { request_id: requestId, status: state.status || 'unknown' },
+    },
+  );
+}
+
+async function verifyCompletedPackage(env, request, result) {
+  if (!env.PUBLISHING_BUCKET) {
+    throw new HttpError(503, 'production_state_unavailable');
+  }
+  const channel = typeof result?.channel === 'string' ? result.channel.trim() : '';
+  const packageId =
+    typeof result?.package_id === 'string' ? result.package_id.trim() : '';
+  if (!channel || !packageId) {
+    throw new HttpError(422, 'missing_package_identity');
+  }
+  if (!CHANNEL_RE.test(channel) || !PACKAGE_RE.test(packageId)) {
+    throw new HttpError(422, 'invalid_package_identity');
+  }
+  if (request.channel && request.channel !== channel) {
+    throw new HttpError(409, 'channel_mismatch');
+  }
+  if (request.package_id && request.package_id !== packageId) {
+    throw new HttpError(409, 'package_mismatch');
+  }
+
+  const metadata = await readMetadata(env, channel, packageId);
+  if (!metadata) throw new HttpError(422, 'package_not_found');
+  if (metadata.package_id !== packageId) {
+    throw new HttpError(422, 'package_metadata_mismatch');
+  }
+  if (!metadata.channel || metadata.channel.slug !== channel) {
+    throw new HttpError(422, 'package_channel_mismatch');
+  }
+
+  const projectId =
+    typeof metadata.project_id === 'string' ? metadata.project_id.trim() : '';
+  if (!projectId) throw new HttpError(422, 'package_project_missing');
+  if (request.project_id && request.project_id !== projectId) {
+    throw new HttpError(409, 'project_mismatch');
+  }
+  const reportedProject =
+    typeof result?.project_id === 'string' ? result.project_id.trim() : '';
+  if (reportedProject && reportedProject !== projectId) {
+    throw new HttpError(409, 'project_mismatch');
+  }
+  if (!metadata.publication_id) {
+    throw new HttpError(422, 'package_publication_missing');
+  }
+
+  const delivery = metadata.delivery || {};
+  const packageStatus = String(delivery.status || '');
+  // A review package must be delivered: a package that is only stored is not
+  // ready for the owner to review.
+  if (!PRODUCTION_REVIEW_STATUSES.has(packageStatus)) {
+    throw new HttpError(422, 'package_not_review_ready');
+  }
+
+  for (const kind of ['video', 'thumbnail']) {
+    const file = (metadata.files || {})[kind];
+    if (!file || file.deleted_at || !file.key) {
+      throw new HttpError(422, `package_${kind}_missing`);
+    }
+    if (!/^[0-9a-f]{64}$/.test(String(file.sha256 || '').toLowerCase())) {
+      throw new HttpError(422, `package_${kind}_unhashed`);
+    }
+    if (!(Number(file.bytes) > 0)) {
+      throw new HttpError(422, `package_${kind}_empty`);
+    }
+    const object = await env.PUBLISHING_BUCKET.head(file.key);
+    if (!object) {
+      throw new HttpError(422, `package_${kind}_not_stored`);
+    }
+    if (Number(object.size) !== Number(file.bytes)) {
+      throw new HttpError(422, `package_${kind}_size_mismatch`);
+    }
+  }
+
+  return { channel, packageId, projectId, packageStatus };
+}
+
+async function handleProductionCallback(request, env, bodyBytes) {
+  await verifyCallback(request, env, bodyBytes);
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bodyBytes));
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+
+  const event = typeof body?.event === 'string' ? body.event.trim().toLowerCase() : '';
+  if (!PRODUCTION_EVENTS.has(event)) {
+    throw new HttpError(400, 'invalid_event');
+  }
+  const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
+  if (!requestId) throw new HttpError(400, 'missing_request_id');
+
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
+  const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
+  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id.trim() : '';
+  const detail = typeof body?.detail === 'string' ? body.detail.slice(0, 500) : '';
+
+  // Identity validation and authorization.
+  if (conversationId && chatId && userId && conversationId !== `telegram:${chatId}:${userId}`) {
+    throw new HttpError(400, 'invalid_conversation_id');
+  }
+  const expectedChatId = String(env.TELEGRAM_CHAT_ID || '');
+  if (expectedChatId && chatId && chatId !== expectedChatId) {
+    throw new HttpError(403, 'unauthorized_chat');
+  }
+
+  // The callback must belong to a request that was durably dispatched. A
+  // callback for an unknown request or another owner is refused.
+  const requestState = await readProductionRequest(env, requestId);
+  if (!requestState) {
+    throw new HttpError(409, 'unknown_request');
+  }
+  if (String(requestState.chat_id) !== chatId || String(requestState.user_id) !== userId) {
+    throw new HttpError(403, 'request_identity_mismatch');
+  }
+  if (
+    requestState.conversation_id &&
+    conversationId &&
+    requestState.conversation_id !== conversationId
+  ) {
+    throw new HttpError(403, 'request_identity_mismatch');
+  }
+
+  const result = body?.result && typeof body.result === 'object' ? body.result : {};
+  const progress = body?.progress && typeof body.progress === 'object' ? body.progress : null;
+
+  const priorStatus = String(requestState.status || 'unknown');
+  if (priorStatus === 'completed') {
+    // A completed request is final. Later events are recorded as ignored and
+    // never move the request backwards or notify again.
+    return json({
+      ok: true,
+      duplicate: true,
+      ignored: true,
+      event,
+      request_id: requestId,
+      status: 'completed',
+    });
+  }
+  if (priorStatus === 'failed') {
+    if (event === 'completed') {
+      throw new HttpError(409, 'terminal_state_conflict');
+    }
+    return json({
+      ok: true,
+      duplicate: true,
+      ignored: true,
+      event,
+      request_id: requestId,
+      status: 'failed',
+    });
+  }
+
+  // Completion is verified from the durable R2 package, never from a flag the
+  // caller sends.
+  let verifiedPackage = null;
+  if (event === 'completed') {
+    verifiedPackage = await verifyCompletedPackage(env, requestState, result);
+  }
+
+  // Durable, idempotent event record.
+  const bodyHash = await sha256Hex(bodyBytes);
+  const eventKey = `${event}:${bodyHash}`;
+  const seen = processedCallbacks(env);
+  if (seen.has(eventKey)) {
+    return json({ ok: true, duplicate: true, event, request_id: requestId });
+  }
+  let state = await readProductionState(env, requestId);
+  if (!state) {
+    state = { request_id: requestId, status: 'unknown', events: [] };
+  }
+  state.events = Array.isArray(state.events) ? state.events : [];
+  const duplicate = state.events.some((entry) => entry && entry.key === eventKey);
+  if (duplicate) {
+    seen.add(eventKey);
+    return json({ ok: true, duplicate: true, event, request_id: requestId });
+  }
+  state.events.push({
+    key: eventKey,
+    event,
+    at: new Date().toISOString(),
+    detail,
+  });
+  if (state.events.length > 200) {
+    state.events = state.events.slice(-100);
+  }
+  if (event === 'completed') state.status = 'completed';
+  else if (event === 'failed') state.status = 'failed';
+  else if (state.status === 'unknown') state.status = 'progress';
+  if (result && Object.keys(result).length) {
+    state.result = result;
+  }
+  await writeProductionState(env, requestId, state);
+  seen.add(eventKey);
+
+  // Update the durable request state. Forward-only: a callback can move a
+  // request to a terminal state but never back out of one.
+  if (event === 'completed') {
+    requestState.status = 'completed';
+    requestState.channel = verifiedPackage.channel;
+    requestState.project_id = requestState.project_id || verifiedPackage.projectId;
+    requestState.package_id = verifiedPackage.packageId;
+    requestState.package_status = verifiedPackage.packageStatus;
+    requestState.terminal_at = new Date().toISOString();
+    requestState.lease_expires_at = null;
+    requestState.result = {
+      channel: verifiedPackage.channel,
+      project_id: requestState.project_id,
+      package_id: verifiedPackage.packageId,
+      package_status: verifiedPackage.packageStatus,
+      detail,
+    };
+  } else if (event === 'failed') {
+    requestState.status = 'failed';
+    requestState.terminal_at = new Date().toISOString();
+    requestState.lease_expires_at = null;
+    requestState.error = detail;
+  } else {
+    if (!requestState.status || requestState.status === 'dispatched') {
+      requestState.status = 'in_progress';
+    }
+    requestState.lease_expires_at = productionLeaseExpiry();
+    requestState.last_progress = progress || { detail };
+  }
+  requestState.last_event_at = new Date().toISOString();
+  await writeProductionRequest(env, requestId, requestState);
+
+  // Notify Telegram for terminal events only (best effort; no secrets).
+  if (event === 'completed' || event === 'failed') {
+    try {
+      const title =
+        event === 'completed'
+          ? `Production complete. Review package is ready (request ${requestId}).`
+          : `Production failed (request ${requestId}).`;
+      const text = [title, detail].filter(Boolean).join('\n').slice(0, 4000);
+      await telegramCall(env, 'sendMessage', { chat_id: chatId || expectedChatId, text });
+    } catch {
+      // Notification failure must not fail the callback.
+    }
+  }
+
+  return json({
+    ok: true,
+    accepted: true,
+    event,
+    request_id: requestId,
+    status: state.status,
+    progress: progress || undefined,
+  });
+}
+
+async function handleProductionDispatch(request, env, bodyBytes) {
+  // Authenticated by the platform HMAC (same as other management routes).
+  await authenticate(request, env, bodyBytes);
+  let body;
+  try {
+    body = bodyBytes.byteLength ? JSON.parse(new TextDecoder().decode(bodyBytes)) : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+  const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
+  const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
+  const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
+  const conversationId = typeof body?.conversation_id === 'string' ? body.conversation_id.trim() : '';
+  const message = typeof body?.message === 'string' ? body.message.trim() : '';
+  const operation = typeof body?.operation === 'string' ? body.operation.trim() : 'produce';
+  const updateId = body?.telegram_update_id;
+
+  if (!requestId) throw new HttpError(400, 'missing_request_id');
+  if (!chatId) throw new HttpError(400, 'missing_chat_id');
+  if (!userId) throw new HttpError(400, 'missing_user_id');
+  if (!message) throw new HttpError(400, 'missing_message');
+  if (operation !== 'produce' && operation !== 'status') throw new HttpError(400, 'invalid_operation');
+  if (conversationId && conversationId !== `telegram:${chatId}:${userId}`) {
+    throw new HttpError(400, 'invalid_conversation_id');
+  }
+
+  // A repeated Telegram update must never start a second production run, even
+  // if the caller generated a new request id for it.
+  const updateIdText = updateId != null ? String(updateId).trim() : '';
+  if (updateIdText && env.PUBLISHING_BUCKET) {
+    const marker = await env.PUBLISHING_BUCKET.get(
+      productionUpdateKey(chatId, updateIdText),
+    );
+    if (marker) {
+      let prior = null;
+      try {
+        prior = JSON.parse(await marker.text());
+      } catch {
+        prior = null;
+      }
+      const priorRequestId =
+        prior && typeof prior.request_id === 'string' ? prior.request_id : '';
+      if (priorRequestId) {
+        return json({
+          ok: true,
+          accepted: false,
+          duplicate: true,
+          request_id: priorRequestId,
+        });
+      }
+    }
+  }
+
+  // Fail closed on authorization: the Worker must know the owner chat.
+  const authorizedChatId = String(env.TELEGRAM_CHAT_ID || '').trim();
+  if (!authorizedChatId) {
+    throw new HttpError(503, 'authorization_not_configured');
+  }
+  if (chatId !== authorizedChatId) {
+    throw new HttpError(403, 'unauthorized_chat');
+  }
+  const authorizedUserId = String(env.TELEGRAM_AUTHORIZED_USER_ID || '').trim();
+  if (authorizedUserId) {
+    const allowed = authorizedUserId.split(',').map((value) => value.trim()).filter(Boolean);
+    if (!allowed.includes(userId)) {
+      throw new HttpError(403, 'unauthorized_user');
+    }
+  }
+
+  // Durable request-level idempotency. The record is written before the
+  // GitHub dispatch, so a crash leaves a resumable request, not a lost one.
+  let requestState = await readProductionRequest(env, requestId);
+  if (requestState) {
+    if (String(requestState.chat_id) !== chatId || String(requestState.user_id) !== userId) {
+      throw new HttpError(409, 'request_identity_mismatch');
+    }
+    if (PRODUCTION_TERMINAL.has(requestState.status)) {
+      return json({
+        ok: true,
+        accepted: false,
+        duplicate: true,
+        request_id: requestId,
+        status: requestState.status,
+      });
+    }
+    if (
+      (requestState.status === 'dispatched' || requestState.status === 'in_progress') &&
+      productionLeaseActive(requestState)
+    ) {
+      return json({
+        ok: true,
+        accepted: false,
+        in_progress: true,
+        request_id: requestId,
+        status: requestState.status,
+      });
+    }
+    requestState.status = 'dispatched';
+    requestState.attempts = Number(requestState.attempts || 0) + 1;
+    requestState.lease_expires_at = productionLeaseExpiry();
+    requestState.operation = operation;
+    if (updateIdText) requestState.telegram_update_id = updateIdText;
+  } else {
+    requestState = {
+      request_id: requestId,
+      status: 'dispatched',
+      chat_id: chatId,
+      user_id: userId,
+      conversation_id: conversationId || `telegram:${chatId}:${userId}`,
+      telegram_update_id: updateIdText,
+      operation,
+      channel: null,
+      project_id: null,
+      package_id: null,
+      package_status: null,
+      attempts: 1,
+      lease_expires_at: productionLeaseExpiry(),
+      claimed_at: null,
+      terminal_at: null,
+      created_at: new Date().toISOString(),
+    };
+  }
+  await writeProductionRequest(env, requestId, requestState);
+
+  const inputs = {
+    request_id: requestId,
+    telegram_update_id: updateIdText,
+    chat_id: chatId,
+    user_id: userId,
+    conversation_id: conversationId || `telegram:${chatId}:${userId}`,
+    message: message.slice(0, 4000),
+    operation,
+  };
+
+  let result;
+  try {
+    result = await dispatchProductionWorkflow(env, inputs);
+  } catch (error) {
+    const current = await readProductionRequest(env, requestId);
+    if (current && !PRODUCTION_TERMINAL.has(current.status)) {
+      current.status = 'dispatch_failed';
+      current.lease_expires_at = null;
+      current.error = String(error?.message || error).slice(0, 200);
+      await writeProductionRequest(env, requestId, current);
+    }
+    throw error;
+  }
+
+  if (updateIdText && env.PUBLISHING_BUCKET) {
+    await env.PUBLISHING_BUCKET.put(
+      productionUpdateKey(chatId, updateIdText),
+      JSON.stringify({ request_id: requestId, chat_id: chatId, update_id: updateIdText }),
+      { httpMetadata: { contentType: 'application/json' } },
+    );
+  }
+
+  return json({
+    ok: true,
+    accepted: result.accepted === true,
+    request_id: requestId,
+    status: 'dispatched',
+  });
+}
+
+async function handleProductionRequestRead(request, env, requestId) {
+  await verifyCallback(request, env, new Uint8Array(0));
+  const state = await readProductionRequest(env, requestId);
+  if (!state) throw new HttpError(404, 'unknown_request');
+  return json({ ok: true, ...state, lease_active: productionLeaseActive(state) });
+}
+
+async function handleProductionRequestClaim(request, env, bodyBytes, requestId) {
+  await verifyCallback(request, env, bodyBytes);
+  let body;
+  try {
+    body = bodyBytes.byteLength
+      ? JSON.parse(new TextDecoder().decode(bodyBytes))
+      : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+  const { chatId, userId, conversationId } = runnerIdentity(body);
+  const state = await readProductionRequest(env, requestId);
+  if (!state) throw new HttpError(409, 'unknown_request');
+  if (String(state.chat_id) !== chatId || String(state.user_id) !== userId) {
+    throw new HttpError(409, 'request_identity_mismatch');
+  }
+  if (state.conversation_id && state.conversation_id !== conversationId) {
+    throw new HttpError(409, 'request_identity_mismatch');
+  }
+
+  const summary = {
+    request_id: requestId,
+    channel: state.channel ?? null,
+    project_id: state.project_id ?? null,
+    package_id: state.package_id ?? null,
+    package_status: state.package_status ?? null,
+    status: state.status,
+  };
+
+  if (PRODUCTION_TERMINAL.has(String(state.status))) {
+    return json({ ok: true, action: 'skip', ...summary });
+  }
+  if (state.status === 'in_progress' && productionLeaseActive(state)) {
+    return json({ ok: true, action: 'skip', ...summary, status: 'in_progress' });
+  }
+
+  const resume = state.status === 'in_progress' || Boolean(state.project_id);
+  state.status = 'in_progress';
+  state.attempts = Number(state.attempts || 0) + 1;
+  state.lease_expires_at = productionLeaseExpiry();
+  state.claimed_at = new Date().toISOString();
+  state.operation = typeof body.operation === 'string' && body.operation.trim()
+    ? body.operation.trim()
+    : state.operation;
+  await writeProductionRequest(env, requestId, state);
+  return json({
+    ok: true,
+    action: resume ? 'resume' : 'proceed',
+    ...summary,
+    status: 'in_progress',
+    attempts: state.attempts,
+  });
+}
+
+async function handleProductionRequestProgress(request, env, bodyBytes, requestId) {
+  await verifyCallback(request, env, bodyBytes);
+  let body;
+  try {
+    body = bodyBytes.byteLength
+      ? JSON.parse(new TextDecoder().decode(bodyBytes))
+      : {};
+  } catch {
+    throw new HttpError(400, 'invalid_json');
+  }
+  const { chatId, userId, conversationId } = runnerIdentity(body);
+  const state = await readProductionRequest(env, requestId);
+  if (!state) throw new HttpError(409, 'unknown_request');
+  if (String(state.chat_id) !== chatId || String(state.user_id) !== userId) {
+    throw new HttpError(409, 'request_identity_mismatch');
+  }
+  if (state.conversation_id && state.conversation_id !== conversationId) {
+    throw new HttpError(409, 'request_identity_mismatch');
+  }
+  if (PRODUCTION_TERMINAL.has(String(state.status))) {
+    throw new HttpError(409, 'terminal_state_conflict');
+  }
+
+  const channel = typeof body.channel === 'string' ? body.channel.trim() : '';
+  if (channel) {
+    if (!CHANNEL_RE.test(channel)) throw new HttpError(400, 'invalid_channel');
+    if (state.channel && state.channel !== channel) {
+      throw new HttpError(409, 'channel_mismatch');
+    }
+    state.channel = channel;
+  }
+  const projectId = typeof body.project_id === 'string' ? body.project_id.trim() : '';
+  if (projectId) {
+    if (state.project_id && state.project_id !== projectId) {
+      throw new HttpError(409, 'project_mismatch');
+    }
+    state.project_id = projectId;
+  }
+  const packageId = typeof body.package_id === 'string' ? body.package_id.trim() : '';
+  if (packageId) {
+    if (!PACKAGE_RE.test(packageId)) throw new HttpError(400, 'invalid_package_id');
+    if (state.package_id && state.package_id !== packageId) {
+      throw new HttpError(409, 'package_mismatch');
+    }
+    state.package_id = packageId;
+  }
+  if (typeof body.package_status === 'string' && body.package_status.trim()) {
+    state.package_status = body.package_status.trim().slice(0, 64);
+  }
+
+  if (!state.status || state.status === 'dispatched') state.status = 'in_progress';
+  state.lease_expires_at = productionLeaseExpiry();
+  state.last_progress = {
+    stage: typeof body.stage === 'string' ? body.stage.slice(0, 64) : 'production',
+    percent: Number.isFinite(body.percent) ? body.percent : null,
+  };
+  await writeProductionRequest(env, requestId, state);
+  return json({
+    ok: true,
+    request_id: requestId,
+    status: state.status,
+    channel: state.channel ?? null,
+    project_id: state.project_id ?? null,
+    package_id: state.package_id ?? null,
+    package_status: state.package_status ?? null,
+  });
+}
+
 /* ------------------------------------------------------------------ router */
 
 async function route(request, env) {
@@ -1826,6 +2551,41 @@ async function route(request, env) {
   // that assistant-only updates do not require a bucket binding.
   if (request.method === 'POST' && path === '/v1/telegram/webhook') {
     return telegramWebhook(request, env, bodyBytes);
+  }
+
+  const productionRequestMatch = path.match(
+    /^\/v1\/production\/requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/,
+  );
+  if (productionRequestMatch && request.method === 'GET') {
+    return handleProductionRequestRead(request, env, productionRequestMatch[1]);
+  }
+  const productionClaimMatch = path.match(
+    /^\/v1\/production\/requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/claim$/,
+  );
+  if (productionClaimMatch && request.method === 'POST') {
+    return handleProductionRequestClaim(
+      request,
+      env,
+      bodyBytes,
+      productionClaimMatch[1],
+    );
+  }
+  const productionProgressMatch = path.match(
+    /^\/v1\/production\/requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/progress$/,
+  );
+  if (productionProgressMatch && request.method === 'POST') {
+    return handleProductionRequestProgress(
+      request,
+      env,
+      bodyBytes,
+      productionProgressMatch[1],
+    );
+  }
+  if (request.method === 'POST' && path === '/v1/production/dispatch') {
+    return handleProductionDispatch(request, env, bodyBytes);
+  }
+  if (request.method === 'POST' && path === '/v1/production/callback') {
+    return handleProductionCallback(request, env, bodyBytes);
   }
 
   if (!env.PUBLISHING_BUCKET) {
