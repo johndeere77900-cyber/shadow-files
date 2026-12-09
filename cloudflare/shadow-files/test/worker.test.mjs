@@ -100,6 +100,12 @@ class MemoryBucket {
     };
   }
 
+  async head(key) {
+    const stored = this.objects.get(key);
+    if (!stored) return null;
+    return { key, size: stored.bytes.byteLength };
+  }
+
   async delete(key) {
     this.objects.delete(key);
   }
@@ -844,4 +850,334 @@ test('multipart part checksum is enforced and duplicate parts are idempotent', a
   const abortRes = await worker.fetch(abortReq, env);
   assert.equal(abortRes.status, 200);
   assert.equal((await abortRes.json()).aborted, true);
+});
+
+/* ------------------------------------------------ production request state */
+
+const CHAT = '424242';
+const USER = '777';
+const CONVERSATION = `telegram:${CHAT}:${USER}`;
+const REQUEST_KEY = 'production/req-9/request.json';
+const METADATA_KEY = 'packages/shadow-files/pkg-0001-aaaa/metadata.json';
+
+function installGitHub({ status = 204 } = {}) {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      calls.push({ url: String(url), body: init.body });
+      return new Response(null, { status });
+    }
+    return original(url, init);
+  };
+  return {
+    calls,
+    restore: () => {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+function readObject(env, key) {
+  const stored = env.PUBLISHING_BUCKET.objects.get(key);
+  if (!stored) return null;
+  return JSON.parse(new TextDecoder().decode(stored.bytes));
+}
+
+function writeObject(env, key, value) {
+  env.PUBLISHING_BUCKET.objects.set(key, {
+    bytes: new TextEncoder().encode(JSON.stringify(value)),
+    httpMetadata: { contentType: 'application/json' },
+    customMetadata: {},
+  });
+}
+
+async function seedProductionRequest(env, overrides = {}) {
+  const state = {
+    request_id: 'req-9',
+    status: 'in_progress',
+    chat_id: CHAT,
+    user_id: USER,
+    conversation_id: CONVERSATION,
+    telegram_update_id: '',
+    operation: 'produce',
+    channel: 'shadow-files',
+    project_id: 'project-1',
+    package_id: null,
+    package_status: null,
+    attempts: 1,
+    lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+    created_at: new Date().toISOString(),
+    ...overrides,
+  };
+  writeObject(env, REQUEST_KEY, state);
+  return state;
+}
+
+function callbackBody(overrides = {}) {
+  return {
+    event: 'completed',
+    request_id: 'req-9',
+    telegram_update_id: '',
+    conversation_id: CONVERSATION,
+    chat_id: CHAT,
+    user_id: USER,
+    detail: 'production complete',
+    result: {
+      project_id: 'project-1',
+      package_id: 'pkg-0001-aaaa',
+      package_status: 'MANUAL_PUBLICATION_PENDING',
+      channel: 'shadow-files',
+    },
+    ...overrides,
+  };
+}
+
+function dispatchBody(overrides = {}) {
+  return {
+    request_id: 'req-2',
+    telegram_update_id: '9001',
+    chat_id: CHAT,
+    user_id: USER,
+    conversation_id: CONVERSATION,
+    message: 'make a video about a cold case',
+    operation: 'produce',
+    ...overrides,
+  };
+}
+
+async function prepareReviewPackage(env, { status = 'MANUAL_PUBLICATION_PENDING' } = {}) {
+  await setupPackage(env);
+  await upload(env, 'video', new Uint8Array(64).fill(3));
+  await upload(env, 'thumbnail', new Uint8Array(32).fill(4), {
+    contentType: 'image/png',
+    filename: 'thumbnail.png',
+  });
+  const metadata = readObject(env, METADATA_KEY);
+  metadata.delivery.status = status;
+  writeObject(env, METADATA_KEY, metadata);
+  return metadata;
+}
+
+test('production dispatch is durably idempotent per request and per Telegram update', async () => {
+  const env = makeEnv({ GITHUB_OWNER: 'owner', GITHUB_REPO: 'repo', GITHUB_TOKEN: 'token' });
+  const github = installGitHub();
+  try {
+    const first = await worker.fetch(
+      await signedRequest('POST', '/v1/production/dispatch', { body: dispatchBody() }),
+      env,
+    );
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).accepted, true);
+
+    const second = await worker.fetch(
+      await signedRequest('POST', '/v1/production/dispatch', { body: dispatchBody() }),
+      env,
+    );
+    const secondBody = await second.json();
+    assert.equal(secondBody.accepted, false);
+    assert.equal(secondBody.duplicate, true);
+
+    // A new request id for the same Telegram update is still a duplicate.
+    const third = await worker.fetch(
+      await signedRequest('POST', '/v1/production/dispatch', {
+        body: dispatchBody({ request_id: 'req-3' }),
+      }),
+      env,
+    );
+    assert.equal((await third.json()).duplicate, true);
+    assert.equal(github.calls.length, 1);
+  } finally {
+    github.restore();
+  }
+});
+
+test('production claim serializes concurrent runs and resumes a stale lease', async () => {
+  const env = makeEnv();
+  await seedProductionRequest(env, { status: 'dispatched', project_id: null });
+  const body = { chat_id: CHAT, user_id: USER, conversation_id: CONVERSATION };
+
+  const first = await worker.fetch(
+    await signedRequest('POST', '/v1/production/requests/req-9/claim', { body }),
+    env,
+  );
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).action, 'proceed');
+
+  const second = await worker.fetch(
+    await signedRequest('POST', '/v1/production/requests/req-9/claim', { body }),
+    env,
+  );
+  const secondBody = await second.json();
+  assert.equal(secondBody.action, 'skip');
+  assert.equal(secondBody.status, 'in_progress');
+
+  const state = readObject(env, REQUEST_KEY);
+  state.lease_expires_at = new Date(Date.now() - 60_000).toISOString();
+  state.project_id = 'project-1';
+  writeObject(env, REQUEST_KEY, state);
+
+  const resume = await worker.fetch(
+    await signedRequest('POST', '/v1/production/requests/req-9/claim', { body }),
+    env,
+  );
+  const resumeBody = await resume.json();
+  assert.equal(resumeBody.action, 'resume');
+  assert.equal(resumeBody.project_id, 'project-1');
+});
+
+test('completed verifies the stored package and ignores result.verified', async () => {
+  const env = makeEnv();
+  await prepareReviewPackage(env);
+  await seedProductionRequest(env);
+  const telegram = installTelegram();
+  try {
+    const response = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+      env,
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.accepted, true);
+    assert.equal(body.status, 'completed');
+
+    const state = readObject(env, REQUEST_KEY);
+    assert.equal(state.status, 'completed');
+    assert.equal(state.package_id, 'pkg-0001-aaaa');
+    assert.equal(state.package_status, 'MANUAL_PUBLICATION_PENDING');
+    assert.equal(telegram.calls.length, 1);
+
+    // A repeat is a duplicate and sends no second notification.
+    const repeat = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+      env,
+    );
+    assert.equal((await repeat.json()).duplicate, true);
+    assert.equal(telegram.calls.length, 1);
+  } finally {
+    telegram.restore();
+  }
+});
+
+test('completed is refused when an artifact is missing or the package is not delivered', async () => {
+  const env = makeEnv();
+  const metadata = await prepareReviewPackage(env);
+  await seedProductionRequest(env);
+  const telegram = installTelegram();
+  try {
+    delete metadata.files.thumbnail;
+    writeObject(env, METADATA_KEY, metadata);
+    const missing = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+      env,
+    );
+    assert.equal(missing.status, 422);
+    assert.equal((await missing.json()).error, 'package_thumbnail_missing');
+
+    metadata.files.thumbnail = {
+      key: 'packages/shadow-files/pkg-0001-aaaa/thumbnail/thumbnail.png',
+      filename: 'thumbnail.png',
+      bytes: 32,
+      sha256: 'f'.repeat(64),
+      content_type: 'image/png',
+    };
+    metadata.delivery.status = 'PACKAGE_READY';
+    writeObject(env, METADATA_KEY, metadata);
+    const notReady = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+      env,
+    );
+    assert.equal(notReady.status, 422);
+    assert.equal((await notReady.json()).error, 'package_not_review_ready');
+
+    const state = readObject(env, REQUEST_KEY);
+    assert.equal(state.status, 'in_progress');
+  } finally {
+    telegram.restore();
+  }
+});
+
+test('a completed callback must match the durable request identity', async () => {
+  const env = makeEnv();
+  await prepareReviewPackage(env);
+  await seedProductionRequest(env, { package_id: 'pkg-0001-aaaa' });
+  const telegram = installTelegram();
+  try {
+    const wrongUser = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', {
+        body: callbackBody({
+          user_id: '888',
+          conversation_id: `telegram:${CHAT}:888`,
+        }),
+      }),
+      env,
+    );
+    assert.equal(wrongUser.status, 403);
+    assert.equal((await wrongUser.json()).error, 'request_identity_mismatch');
+
+    const wrongPackage = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', {
+        body: callbackBody({
+          result: { ...callbackBody().result, package_id: 'pkg-9999-bbbb' },
+        }),
+      }),
+      env,
+    );
+    assert.equal(wrongPackage.status, 409);
+    assert.equal((await wrongPackage.json()).error, 'package_mismatch');
+  } finally {
+    telegram.restore();
+  }
+});
+
+test('terminal request states never move backwards', async () => {
+  const env = makeEnv();
+  const telegram = installTelegram();
+  try {
+    await seedProductionRequest(env, { status: 'failed', lease_expires_at: null });
+    const conflict = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+      env,
+    );
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).error, 'terminal_state_conflict');
+
+    const progress = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', {
+        body: callbackBody({ event: 'progress', result: {} }),
+      }),
+      env,
+    );
+    const progressBody = await progress.json();
+    assert.equal(progressBody.ignored, true);
+    assert.equal(progressBody.status, 'failed');
+
+    await seedProductionRequest(env, {
+      status: 'completed',
+      lease_expires_at: null,
+      package_id: 'pkg-0001-aaaa',
+    });
+    const late = await worker.fetch(
+      await signedRequest('POST', '/v1/production/callback', {
+        body: callbackBody({ event: 'failed', result: {} }),
+      }),
+      env,
+    );
+    const lateBody = await late.json();
+    assert.equal(lateBody.ignored, true);
+    assert.equal(lateBody.status, 'completed');
+    assert.equal(telegram.calls.length, 0);
+  } finally {
+    telegram.restore();
+  }
+});
+
+test('callbacks for unknown requests are refused', async () => {
+  const env = makeEnv();
+  const response = await worker.fetch(
+    await signedRequest('POST', '/v1/production/callback', { body: callbackBody() }),
+    env,
+  );
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error, 'unknown_request');
 });

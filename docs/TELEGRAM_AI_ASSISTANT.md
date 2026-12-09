@@ -114,12 +114,51 @@ seconds, 300-second replay window). Event types: `progress`, `completed`,
 }
 ```
 
+### Durable request state and idempotency
+
+The Worker writes a durable request record to
+`production/<request_id>/request.json` before it calls the GitHub dispatch
+API. A repeated `request_id` returns `accepted: false, duplicate: true` and
+does not dispatch again. A repeated Telegram update is also deduplicated
+through `production/updates/<chat_id>/<update_id>.json`, so a new request id
+for the same update is a duplicate too. A live lease blocks a second run; an
+expired lease allows the same request to be dispatched again so an
+interrupted run resumes.
+
+The runner claims the request before any work:
+
+- `POST /v1/production/requests/{request_id}/claim` returns `proceed`,
+  `resume` or `skip`. `skip` means the request is terminal or another run
+  holds the lease; the runner exits without a new job.
+- `POST /v1/production/requests/{request_id}/progress` binds the channel,
+  project id and package id to the request. Values are forward-only.
+- `GET /v1/production/requests/{request_id}` returns the record.
+
+These routes use the same HMAC convention as the callback. The engine
+database is cached under `shadow-files-production-state-<request_id>`, so a
+resumed run reuses the same project instead of creating a second one. If the
+record already holds a package id, the runner never calls `produce()` again.
+
+### Completion verification
+
 The Worker stores events durably under `production/<request_id>.json` and
 returns `duplicate: true` for a repeated event. A `completed` event is
-rejected unless `result.verified` is true and the stored package metadata
-exists. Only `completed`/`failed` notify Telegram; no signed tokens are
-logged. Autonomous publishing remains false throughout; completion means a
-review package is ready.
+verified from the stored package, not from `result.verified`:
+
+- the request record must exist and belong to the same chat/user;
+- the package id and channel must match the request record;
+- `packages/<channel>/<package_id>/metadata.json` must exist and its
+  `package_id`, `channel.slug` and `project_id` must match;
+- `delivery.status` must be `TELEGRAM_DELIVERED` or
+  `MANUAL_PUBLICATION_PENDING`;
+- the `video` and `thumbnail` files must be recorded with a sha256, a size
+  and an existing R2 object of that size.
+
+Terminal states are forward-only: `progress` or `failed` cannot downgrade a
+completed request, and `completed` after `failed` is refused with 409. Only a
+real transition to `completed`/`failed` notifies Telegram; no signed tokens
+are logged. Autonomous publishing remains false throughout; completion means
+a review package is ready.
 
 ## Authoritative production path
 

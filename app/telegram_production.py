@@ -3,10 +3,13 @@
 This module is invoked by the ``Shadow Files Telegram Production`` GitHub
 Actions workflow (``.github/workflows/telegram_production.yml``). It is a
 thin adapter over the existing ``shadow_platform`` production engine: it
-validates the dispatched inputs, creates or retrieves a durable job record,
-runs ``Orchestrator.produce()`` for a channel/project, and reports the
-result to the Cloudflare integration through the authenticated callback
-contract.
+claims the durable request, resumes or runs ``Orchestrator.produce()``, and
+reports the result through the authenticated callback contract.
+
+Durable request state lives in the Cloudflare Worker's R2 bucket, not in the
+Actions runner. A repeated ``request_id`` therefore never starts a second
+production job, and an interrupted run resumes from the project and package
+ids that the durable record already holds.
 
 It never uploads to YouTube and never enables autonomous publishing.
 """
@@ -19,17 +22,18 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from typing import Any
 
-from shadow_platform.channels import ChannelService
 from shadow_platform.config import PlatformConfig
-from shadow_platform.db import open_platform_database
-from shadow_platform.jobs import JobQueue, QUEUED, RUNNING, SUCCEEDED, FAILED
-from shadow_platform.manual_publishing import MANUAL_PUBLICATION_PENDING, TELEGRAM_DELIVERED
+from shadow_platform.jobs import SUCCEEDED
 from shadow_platform.orchestrator import Orchestrator, PlatformServices
 from shadow_platform.scoping import ChannelScope
+
+CALLBACK_PATH = "/v1/production/callback"
+REVIEW_READY_STATUSES = {"TELEGRAM_DELIVERED", "MANUAL_PUBLICATION_PENDING"}
+REQUEST_PATH = "/v1/production/requests/{request_id}"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -70,28 +74,81 @@ def _validate_inputs() -> dict[str, str]:
     }
 
 
-def _resolve_channel(services: PlatformServices) -> ChannelScope:
-    # Prefer the documented "shadow-files" channel; fall back to the first.
-    channels = services.channels.list_channels(status="ACTIVE")
-    target = None
-    for ch in channels:
-        if getattr(ch, "slug", None) == "shadow-files":
-            target = ch
-            break
-    if target is None and channels:
-        target = channels[0]
-    if target is None:
-        created = services.channels.seed_initial_channels()
-        if created:
-            target = created[0]
-    if target is None:
-        raise RuntimeError("No channel available for production")
-    # seed if needed
+def _identity(inputs: dict[str, str]) -> dict[str, str]:
+    return {
+        "chat_id": inputs["chat_id"],
+        "user_id": inputs["user_id"],
+        "conversation_id": inputs["conversation_id"],
+    }
+
+
+def _signed_api(method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    """Call the Worker with the callback HMAC convention.
+
+    The canonical string is ``METHOD\\npath\\ntimestamp\\nsha256(body)`` with a
+    unix-seconds timestamp, exactly like the callback contract.
+    """
+
+    base = _env("CALLBACK_URL").rstrip("/")
+    secret = _env("CALLBACK_SECRET")
+    if not base or not secret:
+        raise RuntimeError("CALLBACK_URL/CALLBACK_SECRET are required")
+    data = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+    ts = str(int(time.time()))
+    digest = hashlib.sha256(data).hexdigest()
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        f"{method.upper()}\n{path}\n{ts}\n{digest}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    headers = {
+        "content-type": "application/json",
+        "x-shadow-timestamp": ts,
+        "x-shadow-signature": signature,
+    }
+    request = urllib.request.Request(
+        base + path,
+        data=data if payload is not None else None,
+        headers=headers,
+        method=method.upper(),
+    )
     try:
-        services.channels.seed_initial_channels()
-    except Exception:
-        pass
-    return services.channels.scope(target.channel_id)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            raw = response.read().decode("utf-8", "replace")
+            try:
+                body = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                body = {"raw": raw[:300]}
+            return response.status, body
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            body = {"raw": raw[:300]}
+        return exc.code, body
+    except urllib.error.URLError as exc:
+        return 0, {"error": str(exc)[:300]}
+
+
+def _claim(inputs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    return _signed_api(
+        "POST",
+        REQUEST_PATH.format(request_id=inputs["request_id"]) + "/claim",
+        _identity(inputs) | {"operation": inputs["operation"]},
+    )
+
+
+def _record(inputs: dict[str, str], **fields: Any) -> tuple[int, dict[str, Any]]:
+    payload = _identity(inputs) | {key: value for key, value in fields.items() if value is not None}
+    status, body = _signed_api(
+        "POST",
+        REQUEST_PATH.format(request_id=inputs["request_id"]) + "/progress",
+        payload,
+    )
+    if status != 200:
+        raise RuntimeError(f"request state update failed ({status}): {body}")
+    return status, body
 
 
 def _callback(
@@ -100,23 +157,11 @@ def _callback(
     detail: str,
     result: dict[str, Any] | None = None,
     progress: dict[str, Any] | None = None,
-) -> None:
-    """Send one authenticated production callback event.
+) -> tuple[int, dict[str, Any]]:
+    """Send one authenticated production callback event."""
 
-    Contract (agreed with the Cloudflare ``shadow-files`` Worker):
-      POST /v1/production/callback
-      event = "progress" | "completed" | "failed"
-      HMAC-SHA256 over ``POST\n/v1/production/callback\n<ts>\n<sha256(body)>``
-    """
     if event not in {"progress", "completed", "failed"}:
         raise ValueError(f"invalid callback event: {event}")
-    callback_url = _env("CALLBACK_URL")
-    callback_secret = _env("CALLBACK_SECRET")
-    if not callback_url or not callback_secret:
-        print("callback skipped: CALLBACK_URL/CALLBACK_SECRET not set")
-        return
-    base = callback_url.rstrip("/")
-    pathname = "/v1/production/callback"
     body_obj: dict[str, Any] = {
         "event": event,
         "request_id": inputs["request_id"],
@@ -130,25 +175,73 @@ def _callback(
         body_obj["progress"] = progress
     if result:
         body_obj["result"] = result
-    data = json.dumps(body_obj, sort_keys=True).encode("utf-8")
-    ts = str(int(time.time()))
-    digest = hashlib.sha256(data).hexdigest()
-    sig = hmac.new(callback_secret.encode("utf-8"), f"POST\n{pathname}\n{ts}\n{digest}".encode("utf-8"), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(
-        base + pathname,
-        data=data,
-        headers={
-            "content-type": "application/json",
-            "x-shadow-timestamp": ts,
-            "x-shadow-signature": sig,
-        },
-        method="POST",
-    )
+
+    status, body = _signed_api("POST", CALLBACK_PATH, body_obj)
+    print(f"callback {event}: {status} {json.dumps(body, sort_keys=True)[:300]}")
+    return status, body
+
+
+def _resolve_channel(services: PlatformServices, preferred: str | None) -> ChannelScope:
+    if preferred:
+        channel = services.channels.find_by_slug(preferred)
+        if channel is not None:
+            return services.channels.scope(channel.channel_id)
+    channels = services.channels.list_channels(status="ACTIVE")
+    target = None
+    for channel in channels:
+        if getattr(channel, "slug", None) == "shadow-files":
+            target = channel
+            break
+    if target is None and channels:
+        target = channels[0]
+    if target is None:
+        created = services.channels.seed_initial_channels()
+        if created:
+            target = created[0]
+    if target is None:
+        raise RuntimeError("No channel available for production")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            print(f"callback {resp.status}: {resp.read().decode('utf-8', 'replace')[:300]}")
-    except Exception as exc:  # noqa: BLE001
-        print(f"callback failed: {exc}")
+        services.channels.seed_initial_channels()
+    except Exception:  # noqa: BLE001 - seeding is best effort
+        pass
+    return services.channels.scope(target.channel_id)
+
+
+def _package_result(
+    package_id: str | None,
+    package_status: str | None,
+    project_id: str | None,
+    channel_slug: str,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "project_id": project_id,
+        "package_id": package_id,
+        "package_status": package_status,
+        "channel": channel_slug,
+    }
+
+
+def _report_existing_package(
+    inputs: dict[str, str],
+    claim: dict[str, Any],
+    package_id: str,
+    channel_slug: str,
+) -> int:
+    """A package already exists for this request: never build a second one."""
+
+    project_id = claim.get("project_id")
+    package_status = claim.get("package_status")
+    result = _package_result(package_id, package_status, project_id, channel_slug)
+    status, _ = _callback(
+        inputs,
+        "completed",
+        "existing review package",
+        result,
+        progress={"stage": "verify", "percent": 90},
+    )
+    return 0 if 200 <= status < 300 else 1
 
 
 def main() -> int:
@@ -159,20 +252,39 @@ def main() -> int:
         return 2
 
     if inputs["operation"] == "status":
-        print("status operation: no production run")
-        _callback(inputs, "completed", "status check", {"verified": False})
+        status, body = _signed_api(
+            "GET", REQUEST_PATH.format(request_id=inputs["request_id"])
+        )
+        print(json.dumps(body, sort_keys=True))
+        return 0 if status == 200 else 1
+
+    status, claim = _claim(inputs)
+    if status != 200:
+        print(f"claim failed ({status}): {claim}", file=sys.stderr)
+        return 1
+    action = claim.get("action")
+    if action == "skip":
+        print(
+            f"request {inputs['request_id']} is {claim.get('status')}; "
+            "no new production job started"
+        )
         return 0
 
-    # Build services.
     os.environ.setdefault("YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED", "false")
     config = PlatformConfig.from_env()
     services = PlatformServices.build(config)
-    scope = _resolve_channel(services)
+    scope = _resolve_channel(services, claim.get("channel"))
     channel = services.channels.get(scope.channel_id)
     channel_slug = channel.slug
-    orchestrator = Orchestrator(services)
+    if claim.get("channel") and claim["channel"] != channel_slug:
+        print("channel does not match the durable request", file=sys.stderr)
+        return 1
 
-    # Durable job record (idempotent by request_id).
+    package_id = claim.get("package_id")
+    if package_id:
+        return _report_existing_package(inputs, claim, package_id, channel_slug)
+
+    # Durable job record (idempotent by request_id inside this database).
     job_queue = services.jobs
     job = job_queue.enqueue(
         kind="telegram_production",
@@ -181,50 +293,67 @@ def main() -> int:
             "request_id": inputs["request_id"],
             "conversation_id": inputs["conversation_id"],
             "message": inputs["message"],
+            "project_id": claim.get("project_id"),
         },
         idempotency_key=inputs["request_id"],
         max_attempts=2,
     )
     print(f"job {job.job_id} status={job.status}")
 
-    if job.status in {SUCCEEDED}:
-        print("job already succeeded; skipping")
-        _callback(
-            inputs,
-            "completed",
-            "already completed",
-            {"job_id": job.job_id, "channel": channel_slug, "verified": True},
+    if job.status == SUCCEEDED:
+        result = job.result or {}
+        completed_package = result.get("package_id")
+        if completed_package:
+            status, _ = _callback(
+                inputs,
+                "completed",
+                "already completed",
+                _package_result(
+                    completed_package,
+                    result.get("package_status"),
+                    result.get("project_id") or claim.get("project_id"),
+                    channel_slug,
+                    job.job_id,
+                ),
+                progress={"stage": "verify", "percent": 90},
+            )
+            return 0 if 200 <= status < 300 else 1
+        print("job already succeeded without a package", file=sys.stderr)
+        return 1
+
+    project_id = claim.get("project_id")
+    if not project_id:
+        project_id = services.strategy.create_project(
+            scope,
+            title=inputs["message"][:120],
+            topic=inputs["message"],
+            actor="telegram",
         )
-        return 0
+        print(f"project {project_id}")
+        try:
+            _record(inputs, channel=channel_slug, project_id=project_id)
+        except RuntimeError as exc:
+            print(f"state update failed: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print(f"resuming project {project_id}")
+        try:
+            _record(inputs, channel=channel_slug, project_id=project_id)
+        except RuntimeError as exc:
+            print(f"state update failed: {exc}", file=sys.stderr)
+            return 1
 
-    # Create a content project for this request.
-    project_id = services.strategy.create_project(
-        scope,
-        title=inputs["message"][:120],
-        topic=inputs["message"],
-        actor="telegram",
-    )
-    print(f"project {project_id}")
-
-    # Mark job running.
+    worker_id = f"gha-{inputs['request_id'][:8]}"
     try:
-        worker_id = f"gha-{inputs['request_id'][:8]}"
-        leased = job_queue.lease(worker_id=worker_id, kinds=("telegram_production",), lease_seconds=3600)
+        leased = job_queue.lease(
+            worker_id=worker_id, kinds=("telegram_production",), lease_seconds=3600
+        )
         if leased is not None:
             job = leased
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - lease is best effort
         print(f"lease warning: {exc}")
 
-    _callback(
-        inputs,
-        "progress",
-        "production started",
-        {"job_id": job.job_id, "project_id": project_id, "channel": channel_slug},
-        progress={"stage": "production", "percent": 10},
-    )
-
-    package_id = None
-    package_status = None
+    orchestrator = Orchestrator(services)
     try:
         run = orchestrator.produce(
             scope,
@@ -233,41 +362,48 @@ def main() -> int:
             narration=True,
             request_publication=True,
         )
-        if run.package_id:
-            package_id = run.package_id
-        if run.package_status:
-            package_status = run.package_status
+        package_id = run.package_id
+        package_status = run.package_status
         ok = bool(run.ok)
-        # A review package is verified only when it was durably prepared.
-        verified = bool(package_id)
-        detail = "production complete" if ok else "production failed"
-        result = {
-            "job_id": job.job_id,
-            "project_id": project_id,
-            "package_id": package_id,
-            "package_status": package_status,
-            "channel": channel_slug,
-            "verified": verified,
-            "ok": ok,
-        }
-        if ok and verified:
+        result = _package_result(
+            package_id, package_status, project_id, channel_slug, job.job_id
+        )
+        if package_id:
+            try:
+                _record(
+                    inputs,
+                    channel=channel_slug,
+                    project_id=project_id,
+                    package_id=package_id,
+                    package_status=package_status,
+                    stage="package",
+                )
+            except RuntimeError as exc:
+                print(f"state update failed: {exc}", file=sys.stderr)
+                return 1
+
+        if ok and package_id and package_status in REVIEW_READY_STATUSES:
             try:
                 job_queue.complete(job.job_id, worker_id, result=result)
             except Exception as exc:  # noqa: BLE001
                 print(f"complete warning: {exc}")
-            _callback(inputs, "completed", detail, result)
-            # A review package is ready; nothing has been published.
+            status, _ = _callback(
+                inputs, "completed", "production complete", result
+            )
             print(json.dumps(result, sort_keys=True))
-            return 0
-        else:
-            reason = detail if not ok else "production finished without a verified package"
-            try:
-                job_queue.fail(job.job_id, worker_id, reason)
-            except Exception as exc:  # noqa: BLE001
-                print(f"fail warning: {exc}")
-            result["detail"] = reason
-            _callback(inputs, "failed", reason, result)
-            return 1
+            return 0 if 200 <= status < 300 else 1
+
+        reason = (
+            "production failed"
+            if not ok
+            else f"production finished without a review-ready package ({package_status})"
+        )
+        try:
+            job_queue.fail(job.job_id, worker_id, reason)
+        except Exception as exc:  # noqa: BLE001
+            print(f"fail warning: {exc}")
+        _callback(inputs, "failed", reason, result)
+        return 1
     except Exception as exc:  # noqa: BLE001
         err = str(exc)[:500]
         print(f"production exception: {err}", file=sys.stderr)
@@ -275,7 +411,12 @@ def main() -> int:
             job_queue.fail(job.job_id, worker_id, err)
         except Exception:
             pass
-        _callback(inputs, "failed", err, {"job_id": job.job_id, "project_id": project_id, "channel": channel_slug, "verified": False})
+        _callback(
+            inputs,
+            "failed",
+            err,
+            _package_result(None, None, project_id, channel_slug, job.job_id),
+        )
         return 1
 
 

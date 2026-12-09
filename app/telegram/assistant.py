@@ -135,8 +135,13 @@ class TelegramAssistant:
         update_id: int | None = None,
     ) -> AssistantResponse:
         conversation_id = self.memory.conversation_id(message.chat_id, message.user_id)
+        # A repeated Telegram update must map to the same request id so the
+        # dispatcher can deduplicate it durably.
+        request_id = (
+            f"tg-{message.chat_id}-{update_id}" if update_id is not None else None
+        )
         result = self.tools.dispatch_production(
-            request_id=None,
+            request_id=request_id,
             chat_id=message.chat_id,
             user_id=message.user_id,
             conversation_id=conversation_id,

@@ -79,6 +79,18 @@ jobs:
             python3 -m pip install -r requirements.txt
           fi
 
+      # The engine keeps its project, render and package records in SQLite.
+      # Restoring the database keyed by request_id lets an interrupted run
+      # resume the same project instead of creating a second one. The cache is
+      # saved by the post-job step even when the run fails.
+      - name: Restore production state
+        uses: actions/cache@v4
+        with:
+          path: |
+            shadow_files.db
+            data/storage
+          key: shadow-files-production-state-${{ inputs.request_id }}
+
       - name: Validate inputs
         env:
           REQUEST_ID: ${{ inputs.request_id }}
@@ -162,6 +174,8 @@ jobs:
           CALLBACK_URL: ${{ secrets.SHADOW_CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.SHADOW_CALLBACK_SECRET }}
           YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED: "false"
+          SHADOW_DATABASE_URL: sqlite:///shadow_files.db
+          SHADOW_STORAGE_ROOT: data/storage
         run: |
           set -euo pipefail
           python3 -m app.telegram_production
