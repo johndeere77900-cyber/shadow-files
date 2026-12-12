@@ -40,7 +40,8 @@ characters, so a placeholder cannot stand in for a source.
    directory and stores each source as a research document.
 3. Claims are extracted from each document by the deterministic classifier in
    `shadow_platform/research.py`.
-4. The preflight runs. It fails if the channel still has no claims.
+4. `shadow_platform.editorial_overrides` applies that channel's review file.
+5. The preflight runs. It fails if the channel still has no claims.
 
 Ingestion is idempotent: the document checksum is unique per channel and a claim
 statement is stored once per document, so a repeated run adds nothing. A source
@@ -56,25 +57,79 @@ data survive by design:
 | --- | --- | --- |
 | Approved sources and their revisions | Git, `research/sources/<channel>/` | Yes |
 | Claims and classifications | Runner SQLite (restored from the `actions/cache` entry) | No, but they are re-derived |
-| Editorial corrections (`set_claim_type`) | Runner SQLite only | **No** |
-| Ingestion audit history | Runner SQLite `platform_audit` | **No** |
+| Editorial corrections | Git, `research/reviews/<channel>/claims.json` | Yes |
+| Ingestion audit history | Runner SQLite `platform_audit` | No |
 | Channel state, projects, packages | Runner SQLite | No |
 
 A cache can be evicted and a runner is discarded after the job. When the cache
 is gone, the next run rebuilds the same documents and the same claims from the
-repository, because the classifier is deterministic. A correction an editor made
-only in SQLite (a promoted `VERIFIED`, a manual `OUTDATED`) is lost at that
-point. Version-controlled sources stay recoverable in every case.
+repository, because the classifier is deterministic. A correction typed only
+into SQLite with `set_claim_type` is lost at that point. A correction committed
+to a review file is applied again on every run.
 
-Durable shared storage is therefore required before corrections and audit
-history can be trusted across runs. The smallest compatible option is to keep
-the repository as the source of truth and commit editorial overrides as review
-files, for example `research/reviews/<channel-slug>/claims.json` holding
-`{checksum, statement, claim_type, notes, reviewer, reviewed_at}`. Ingestion
-would apply the override after extraction. This needs no new infrastructure or
-credentials; it needs a reviewed pull request for every correction. An external
-database (for example Postgres) would give live editing, but it needs a
-migration, a secret and an authorization decision, so it is not introduced here.
+## Editorial overrides
+
+Reviewed corrections live in Git:
+
+```
+research/reviews/<channel-slug>/claims.json
+```
+
+```json
+{
+  "schema_version": 1,
+  "channel": "shadow-files",
+  "overrides": [
+    {
+      "override_id": "somerton-cause-of-death-is-reported-speech",
+      "document_slug": "somerton-man-discovery",
+      "source_uri": "https://www.abc.net.au/news/...",
+      "source_sha256": "cc589d...c07ddf",
+      "claim_sha256": "8b0daa...f0b3",
+      "statement_excerpt": "They agreed the death was probably caused by poison...",
+      "previous_claim_type": "OPINION",
+      "claim_type": "UNVERIFIED",
+      "rationale": "The sentence reports what the inquest witnesses agreed...",
+      "reviewer": "Shadow Files editorial desk (project maintainer role)",
+      "reviewed_at": "2026-12-12",
+      "supporting_evidence": ["https://www.abc.net.au/news/..."]
+    }
+  ]
+}
+```
+
+Why the identifiers look like this:
+
+- `document_slug` is the source file name (`somerton-man-discovery`), not a
+  `document_id`. Document and claim ids are random UUIDs, so they are different
+  in every fresh database and cannot identify a claim across runs.
+- `source_sha256` is the SHA-256 of the source body, with no channel id mixed
+  in. The stored document checksum includes the channel id, so it also changes
+  on a fresh database.
+- `claim_sha256` is the SHA-256 of the claim statement with whitespace
+  collapsed. The statement text is stable because extraction is deterministic.
+
+Ingestion applies the review file after extraction and after supersession, in a
+fixed order, in the channel named by the file and the directory. It validates
+the whole file first and fails the run on a malformed file. A record whose
+document is missing or withdrawn, whose source checksum changed, whose
+statement digest matches no claim, or whose `previous_claim_type` no longer
+matches the classifier is reported **stale** and is not applied. Stale records
+stay in Git; they are never deleted to make a run quiet.
+
+A `VERIFIED` override must carry `supporting_evidence` and an explicit
+`approval` object (`approved_by`, `approved_at`), so an unsupported claim is
+never promoted silently. The classifier itself is not changed. Its original
+result is kept in `research_claims.original_claim_type` and the review id in
+`override_id`, so the database can always show extracted type versus reviewed
+type. Every application and every stale record is written to the platform
+audit log.
+
+Ad-hoc `set_claim_type` remains available for a live dashboard correction, but a
+correction that must survive a lost runner belongs in a review file and a
+reviewed pull request. An external database (for example Postgres) would give
+live shared editing, but it needs a migration, a secret and an authorization
+decision, so it is not introduced here.
 
 ## Source updates and removals
 

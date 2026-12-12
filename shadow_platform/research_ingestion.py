@@ -24,6 +24,11 @@ Nothing here fetches the web, rewrites a source or promotes an unverified
 statement to a fact. The claim classifier in :mod:`shadow_platform.research`
 decides the claim type from the sentence itself, so an allegation stays an
 allegation.
+
+Reviewed editorial corrections live in ``research/reviews/<channel>/claims.json``
+and are applied after extraction by :mod:`shadow_platform.editorial_overrides`.
+They are version-controlled, so a correction is rebuilt from Git when the
+runner database is lost.
 """
 
 from __future__ import annotations
@@ -34,6 +39,11 @@ from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shadow_platform.editorial_overrides import (
+    OverrideReport,
+    apply_overrides,
+    reviews_root_for,
+)
 from shadow_platform.errors import PlatformError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -43,6 +53,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 SOURCES_ROOT = Path("research/sources")
 REQUIRED_FIELDS = ("title", "uri", "publisher", "retrieved_at", "licence")
 MIN_BODY_CHARS = 200
+
+# Sentinel: derive the review directory from the sources root.
+_DERIVE_REVIEWS = object()
 
 
 class ResearchIngestionError(PlatformError):
@@ -85,6 +98,10 @@ class IngestionReport:
     claims_created: int = 0
     documents_superseded: int = 0
     superseded_sources: list[str] = field(default_factory=list)
+    overrides_applied: int = 0
+    overrides_unchanged: int = 0
+    overrides_stale: int = 0
+    overrides: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -95,6 +112,10 @@ class IngestionReport:
             "claims_created": self.claims_created,
             "documents_superseded": self.documents_superseded,
             "superseded_sources": self.superseded_sources,
+            "overrides_applied": self.overrides_applied,
+            "overrides_unchanged": self.overrides_unchanged,
+            "overrides_stale": self.overrides_stale,
+            "overrides": self.overrides,
             "sources": self.sources,
         }
 
@@ -211,6 +232,7 @@ def ingest_channel(
     scope: "ChannelScope",
     *,
     root: str | Path | None = None,
+    reviews_root: str | Path | None | object = _DERIVE_REVIEWS,
     actor: str = "research-ingestion",
 ) -> IngestionReport:
     """Ingest the approved sources of one channel into its research library.
@@ -285,6 +307,24 @@ def ingest_channel(
         str(document.meta.get("source_slug") or document.title) for document in retired
     ]
 
+    # Version-controlled editorial corrections are applied after extraction (and
+    # after supersession), so a lost runner database rebuilds the same reviewed
+    # classifications from Git. A stale correction is reported, never applied to
+    # a different claim.
+    review_location = (
+        reviews_root_for(root) if reviews_root is _DERIVE_REVIEWS else reviews_root
+    )
+    overrides: OverrideReport = apply_overrides(
+        services,
+        scope,
+        reviews_root=review_location,  # type: ignore[arg-type]
+        actor=actor,
+    )
+    report.overrides_applied = overrides.applied
+    report.overrides_unchanged = overrides.unchanged
+    report.overrides_stale = overrides.stale
+    report.overrides = [outcome.as_dict() for outcome in overrides.outcomes]
+
     services.audit.record(
         actor=actor,
         action="research.ingest_approved",
@@ -296,6 +336,14 @@ def ingest_channel(
             "claims_created": report.claims_created,
             "documents_superseded": report.documents_superseded,
             "superseded_sources": report.superseded_sources,
+            "overrides_applied": report.overrides_applied,
+            "overrides_unchanged": report.overrides_unchanged,
+            "overrides_stale": report.overrides_stale,
+            "stale_overrides": [
+                outcome["override_id"]
+                for outcome in report.overrides
+                if outcome["status"] == "stale"
+            ],
             "sources": [source["slug"] for source in report.sources],
         },
     )
@@ -306,6 +354,7 @@ def ingest_all(
     services: "PlatformServices",
     *,
     root: str | Path | None = None,
+    reviews_root: str | Path | None | object = _DERIVE_REVIEWS,
     actor: str = "research-ingestion",
 ) -> list[IngestionReport]:
     """Ingest approved sources for every active channel that has a directory."""
@@ -320,6 +369,7 @@ def ingest_all(
                 services,
                 services.channels.scope(channel.channel_id),
                 root=root,
+                reviews_root=reviews_root,
                 actor=actor,
             )
         )

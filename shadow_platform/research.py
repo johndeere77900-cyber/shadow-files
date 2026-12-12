@@ -101,6 +101,10 @@ class Claim:
     claim_type: str
     confidence: float
     created_at: datetime
+    # Set only when a version-controlled editorial override changed the type.
+    # ``original_claim_type`` keeps the classifier's own result for audit.
+    original_claim_type: str | None = None
+    override_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -519,6 +523,54 @@ class ResearchLibrary:
         self._connection.commit()
         return self.get_claim(scope, claim_id)
 
+    def apply_editorial_override(
+        self,
+        scope: ChannelScope,
+        claim_id: str,
+        claim_type: str,
+        *,
+        override_id: str,
+        rationale: str,
+    ) -> tuple[Claim, bool]:
+        """Apply one reviewed editorial correction. Returns ``(claim, changed)``.
+
+        The classifier's own result is kept in ``original_claim_type`` on the
+        first application, so an audit can always compare the extracted type
+        with the reviewed one. Applying the same override again changes
+        nothing, so a repeated runner execution is idempotent.
+        """
+
+        if claim_type not in CLAIM_TYPES:
+            raise PlatformError(f"Unknown claim type: {claim_type}")
+        if not override_id.strip():
+            raise PlatformError("An editorial override needs an override id.")
+        row = self._connection.execute(
+            "SELECT * FROM research_claims WHERE claim_id = ? AND channel_id = ?",
+            (claim_id, scope.channel_id),
+        ).fetchone()
+        if row is None:
+            raise PlatformError(f"Claim '{claim_id}' does not exist in this channel.")
+
+        if row["claim_type"] == claim_type and row["override_id"] == override_id:
+            return self._row_to_claim(row), False
+
+        original = row["original_claim_type"] or row["claim_type"]
+        self._connection.execute(
+            "UPDATE research_claims SET claim_type = ?, notes = ?, "
+            "original_claim_type = ?, override_id = ? "
+            "WHERE claim_id = ? AND channel_id = ?",
+            (
+                claim_type,
+                rationale.strip(),
+                original,
+                override_id.strip(),
+                claim_id,
+                scope.channel_id,
+            ),
+        )
+        self._connection.commit()
+        return self.get_claim(scope, claim_id), True
+
     def get_claim(self, scope: ChannelScope, claim_id: str) -> Claim:
         row = self._connection.execute(
             "SELECT * FROM research_claims WHERE claim_id = ? AND channel_id = ?",
@@ -607,4 +659,6 @@ class ResearchLibrary:
             claim_type=row["claim_type"],
             confidence=float(row["confidence"]),
             created_at=datetime.fromisoformat(row["created_at"]),
+            original_claim_type=row["original_claim_type"],
+            override_id=row["override_id"],
         )

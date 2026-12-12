@@ -122,12 +122,20 @@ class ApprovedResearchIngestionTests(PlatformTestCase):
 
         verified = [claim for claim in claims if claim.claim_type == VERIFIED]
         self.assertTrue(verified)
-        for claim in verified:
+        classifier_verified = [claim for claim in verified if not claim.override_id]
+        self.assertTrue(classifier_verified)
+        for claim in classifier_verified:
             self.assertIn(
                 "according to",
                 claim.statement.lower(),
                 "a VERIFIED claim must carry its attribution",
             )
+        for claim in verified:
+            if claim.override_id:
+                # A reviewed override may verify a sentence whose attribution
+                # sits in the previous sentence. Its review record must carry
+                # supporting evidence and an approval record.
+                self.assertEqual(claim.original_claim_type, "UNVERIFIED")
 
     def test_removed_source_is_superseded_not_spoken(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

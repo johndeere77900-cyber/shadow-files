@@ -487,6 +487,13 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        7,
+        """
+        ALTER TABLE research_claims ADD COLUMN original_claim_type TEXT;
+        ALTER TABLE research_claims ADD COLUMN override_id TEXT;
+        """,
+    ),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]
