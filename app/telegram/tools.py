@@ -133,6 +133,7 @@ class TelegramAssistantTools:
         conversation_id = kwargs.get("conversation_id")
         message = kwargs.get("message") or kwargs.get("text") or kwargs.get("topic") or ""
         operation = kwargs.get("operation") or "produce"
+        channel = kwargs.get("channel")
 
         if dispatch is not None:
             try:
@@ -143,6 +144,7 @@ class TelegramAssistantTools:
                     conversation_id=conversation_id,
                     message=message,
                     operation=operation,
+                    channel=channel,
                 )
             except Exception as exc:  # noqa: BLE001 - tool boundary
                 return ToolResult(
@@ -166,6 +168,7 @@ class TelegramAssistantTools:
                     "request_id": request_id,
                     "accepted": True,
                     "operation": operation,
+                    "channel": channel,
                     "conversation_id": conversation_id,
                     "note": "Production request accepted by the dispatch API. "
                     "Completion will be reported when the review package is ready.",
@@ -181,6 +184,7 @@ class TelegramAssistantTools:
                 "request_id": request_id,
                 "accepted": True,
                 "operation": operation,
+                "channel": channel,
                 "conversation_id": conversation_id,
                 "note": "Production dispatch is handled by the Cloudflare ingress; "
                 "no autonomous publishing is performed.",

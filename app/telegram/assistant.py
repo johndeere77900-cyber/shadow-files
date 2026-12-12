@@ -17,6 +17,12 @@ from app.telegram.conversation_memory import (
 from app.telegram.messages import IncomingMessage, OutgoingMessage
 from app.telegram.tools import TelegramAssistantTools
 from shadow_platform.ai import CloudflareAIChatClient, AIServiceError
+from shadow_platform.channel_routing import (
+    CLARIFICATION_TEXT,
+    channel_display_name,
+    clarification_choice,
+    resolve_channel_intent,
+)
 
 TELEGRAM_MESSAGE_LIMIT = 4096
 
@@ -98,6 +104,21 @@ class TelegramAssistant:
         if not self._authorized(message):
             return self._single(message, "This chat is not authorized.")
 
+        # A previous production request waited for a channel. If this message
+        # names one, run the saved request with that channel.
+        pending = self.memory.get_metadata(
+            message.chat_id, message.user_id
+        ).get("pending_production")
+        if pending:
+            answer = clarification_choice(text) or resolve_channel_intent(text).slug
+            if answer:
+                return self._handle_production_request(
+                    message,
+                    str(pending),
+                    update_id=update_id,
+                    channel=answer,
+                )
+
         if self._is_production_request(text):
             return self._handle_production_request(message, text, update_id=update_id)
 
@@ -121,6 +142,10 @@ class TelegramAssistant:
         "new video",
         "video about",
         "documentary about",
+        "want a video",
+        "need a video",
+        "a video for",
+        "video for",
     )
 
     def _is_production_request(self, text: str) -> bool:
@@ -133,8 +158,27 @@ class TelegramAssistant:
         text: str,
         *,
         update_id: int | None = None,
+        channel: str | None = None,
     ) -> AssistantResponse:
         conversation_id = self.memory.conversation_id(message.chat_id, message.user_id)
+        remembered = self.memory.get_metadata(
+            message.chat_id, message.user_id
+        ).get("channel")
+        intent_slug = channel or resolve_channel_intent(
+            text, remembered=remembered if isinstance(remembered, str) else None
+        ).slug
+        if not intent_slug:
+            # Ask once, keep the request, and never guess.
+            self.memory.set_metadata(
+                message.chat_id, message.user_id, pending_production=text
+            )
+            return self._single(message, CLARIFICATION_TEXT)
+        self.memory.set_metadata(
+            message.chat_id,
+            message.user_id,
+            channel=intent_slug,
+            pending_production=None,
+        )
         # A repeated Telegram update must map to the same request id so the
         # dispatcher can deduplicate it durably.
         request_id = (
@@ -147,13 +191,15 @@ class TelegramAssistant:
             conversation_id=conversation_id,
             message=text,
             operation="produce",
+            channel=intent_slug,
         )
         if not result.ok:
             fallback = "I could not submit the production request. Please try again."
             return self._single(message, fallback, failed=True, reason=str(result.data.get("error")))
         request_id = result.data.get("request_id")
         reply = (
-            f"Production request accepted (request {request_id}).\n"
+            f"Production request accepted (request {request_id}) "
+            f"for {channel_display_name(intent_slug)}.\n"
             "The video will be produced and a review package will be sent "
             "when ready. No publication has been performed."
         )
