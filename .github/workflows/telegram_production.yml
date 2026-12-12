@@ -47,6 +47,11 @@ on:
         required: false
         default: 'produce'
         type: string
+      channel:
+        description: "Resolved channel slug (shadow-files or football)"
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: shadow-files-production-${{ inputs.request_id }}
@@ -79,17 +84,29 @@ jobs:
             python3 -m pip install -r requirements.txt
           fi
 
+      # Pillow needs a real TrueType font for scene cards and thumbnails.
+      # Without it the thumbnail stage degrades and the review package is
+      # incomplete.
+      - name: Install fonts
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core
+
       # The engine keeps its project, render and package records in SQLite.
       # Restoring the database keyed by request_id lets an interrupted run
-      # resume the same project instead of creating a second one. The cache is
-      # saved by the post-job step even when the run fails.
+      # resume the same project instead of creating a second one. The channel
+      # restore key reuses the channel's research baseline across requests.
+      # The cache is saved by the post-job step even when the run fails.
       - name: Restore production state
         uses: actions/cache@v4
         with:
           path: |
             shadow_files.db
             data/storage
-          key: shadow-files-production-state-${{ inputs.request_id }}
+          key: shadow-files-production-state-${{ inputs.channel || 'shadow-files' }}-${{ inputs.request_id }}
+          restore-keys: |
+            shadow-files-production-state-${{ inputs.channel || 'shadow-files' }}-
 
       - name: Validate inputs
         env:
@@ -100,6 +117,7 @@ jobs:
           CONVERSATION_ID: ${{ inputs.conversation_id }}
           MESSAGE: ${{ inputs.message }}
           OPERATION: ${{ inputs.operation }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -123,6 +141,9 @@ jobs:
           operation = (os.environ.get("OPERATION") or "produce").strip() or "produce"
           if operation not in {"produce", "status"}:
               raise SystemExit("invalid operation")
+          channel = (os.environ.get("CHANNEL") or "").strip()
+          if channel and not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", channel):
+              raise SystemExit("invalid channel")
           update_id = (os.environ.get("TELEGRAM_UPDATE_ID") or "").strip()
           if update_id and not re.fullmatch(r"[0-9]{1,20}", update_id):
               raise SystemExit("invalid telegram_update_id")
@@ -171,6 +192,7 @@ jobs:
           CONVERSATION_ID: ${{ inputs.conversation_id }}
           MESSAGE: ${{ inputs.message }}
           OPERATION: ${{ inputs.operation }}
+          CHANNEL: ${{ inputs.channel }}
           CALLBACK_URL: ${{ secrets.SHADOW_CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.SHADOW_CALLBACK_SECRET }}
           YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED: "false"

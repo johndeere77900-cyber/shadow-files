@@ -29,6 +29,10 @@ from typing import Any
 from shadow_platform.config import PlatformConfig
 from shadow_platform.jobs import SUCCEEDED
 from shadow_platform.orchestrator import Orchestrator, PlatformServices
+from shadow_platform.research_ingestion import (
+    ResearchIngestionError,
+    ingest_channel,
+)
 from shadow_platform.scoping import ChannelScope
 
 CALLBACK_PATH = "/v1/production/callback"
@@ -182,10 +186,28 @@ def _callback(
 
 
 def _resolve_channel(services: PlatformServices, preferred: str | None) -> ChannelScope:
+    """Resolve the channel of a production request, fail closed.
+
+    A fresh Actions runner starts with an empty SQLite file, so the seeded
+    channel profiles may not exist yet. Seeding is idempotent and must run
+    before the slug lookup; otherwise every cold run with an explicit channel
+    fails with "channel is not registered".
+    """
+
+    try:
+        services.channels.seed_initial_channels()
+    except Exception as exc:  # noqa: BLE001 - routing must fail closed
+        raise RuntimeError(f"channel seeding failed: {exc}") from exc
+
     if preferred:
         channel = services.channels.find_by_slug(preferred)
-        if channel is not None:
-            return services.channels.scope(channel.channel_id)
+        if channel is None:
+            raise RuntimeError(f"channel '{preferred}' is not registered")
+        if channel.status != "ACTIVE":
+            raise RuntimeError(
+                f"channel '{preferred}' is {channel.status.lower()}, not active"
+            )
+        return services.channels.scope(channel.channel_id)
     channels = services.channels.list_channels(status="ACTIVE")
     target = None
     for channel in channels:
@@ -195,15 +217,7 @@ def _resolve_channel(services: PlatformServices, preferred: str | None) -> Chann
     if target is None and channels:
         target = channels[0]
     if target is None:
-        created = services.channels.seed_initial_channels()
-        if created:
-            target = created[0]
-    if target is None:
         raise RuntimeError("No channel available for production")
-    try:
-        services.channels.seed_initial_channels()
-    except Exception:  # noqa: BLE001 - seeding is best effort
-        pass
     return services.channels.scope(target.channel_id)
 
 
@@ -221,6 +235,34 @@ def _package_result(
         "package_status": package_status,
         "channel": channel_slug,
     }
+
+
+PREFLIGHT_CAPABILITIES = ("video.render", "image.compose")
+
+
+def _preflight(services: PlatformServices, scope: ChannelScope) -> list[str]:
+    """Check every capability that production needs before it starts.
+
+    A missing capability is reported as a precise, sanitized reason. The
+    request fails instead of starting a long render that cannot finish.
+    """
+
+    missing: list[str] = []
+    for name in PREFLIGHT_CAPABILITIES:
+        capability = services.capabilities.get(name)
+        if not capability.available:
+            missing.append(f"{name} unavailable ({capability.detail})")
+    claims = services.research.claims(
+        scope,
+        claim_types=["VERIFIED", "UNVERIFIED", "ALLEGATION"],
+        limit=1,
+    )
+    if not claims:
+        missing.append(
+            "research has no claims for this channel; ingest approved sources "
+            "before producing (the engine will not invent facts)"
+        )
+    return missing
 
 
 def _report_existing_package(
@@ -273,16 +315,72 @@ def main() -> int:
     os.environ.setdefault("YOUTUBE_AUTONOMOUS_PUBLISHING_ENABLED", "false")
     config = PlatformConfig.from_env()
     services = PlatformServices.build(config)
-    scope = _resolve_channel(services, claim.get("channel"))
-    channel = services.channels.get(scope.channel_id)
+    try:
+        scope = _resolve_channel(services, claim.get("channel"))
+        channel = services.channels.get(scope.channel_id)
+    except Exception as exc:  # noqa: BLE001 - channel routing must fail closed
+        detail = f"channel routing failed: {exc}"
+        print(detail, file=sys.stderr)
+        _callback(
+            inputs,
+            "failed",
+            detail[:500],
+            _package_result(None, None, claim.get("project_id"), ""),
+        )
+        return 1
     channel_slug = channel.slug
     if claim.get("channel") and claim["channel"] != channel_slug:
-        print("channel does not match the durable request", file=sys.stderr)
+        detail = "channel does not match the durable request"
+        print(detail, file=sys.stderr)
+        _callback(
+            inputs,
+            "failed",
+            detail,
+            _package_result(None, None, claim.get("project_id"), channel_slug),
+        )
         return 1
 
     package_id = claim.get("package_id")
     if package_id:
         return _report_existing_package(inputs, claim, package_id, channel_slug)
+
+    # Durable research ingestion: the approved sources for this channel live in
+    # the repository, so a fresh runner gets real, attributed research without
+    # depending on a cache that can be evicted. Ingestion is idempotent.
+    try:
+        ingestion = ingest_channel(services, scope, actor="telegram")
+        print(
+            "research ingestion: "
+            + json.dumps(ingestion.as_dict(), sort_keys=True)[:800]
+        )
+        _record(inputs, channel=channel_slug, stage="research")
+    except (ResearchIngestionError, RuntimeError) as exc:
+        detail = f"research ingestion failed: {exc}"
+        print(detail, file=sys.stderr)
+        _callback(
+            inputs,
+            "failed",
+            detail[:500],
+            _package_result(None, None, claim.get("project_id"), channel_slug),
+        )
+        return 1
+
+    # Production preflight: refuse to start expensive work when a required
+    # capability or the research baseline is missing.
+    missing = _preflight(services, scope)
+    if missing:
+        detail = "production preflight failed: " + "; ".join(missing)
+        print(detail, file=sys.stderr)
+        _callback(
+            inputs,
+            "failed",
+            detail[:500],
+            _package_result(None, None, claim.get("project_id"), channel_slug),
+        )
+        return 1
+    if not services.narration.available():
+        print("narration unavailable; rendering a silent review video")
+        _record(inputs, channel=channel_slug, stage="preflight")
 
     # Durable job record (idempotent by request_id inside this database).
     job_queue = services.jobs

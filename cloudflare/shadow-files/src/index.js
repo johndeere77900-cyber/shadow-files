@@ -1083,6 +1083,141 @@ function formatAiAnswer(result) {
   return answer;
 }
 
+/* ------------------------------------------------ channel intent routing */
+
+const PRODUCTION_REQUEST_PHRASES = [
+  'make a video',
+  'make video',
+  'create a video',
+  'create video',
+  'produce a video',
+  'produce video',
+  'render a video',
+  'new video',
+  'video about',
+  'documentary about',
+  'want a video',
+  'need a video',
+  'a video for',
+  'video for',
+];
+
+const CHANNEL_NAMES = {
+  'shadow-files': 'Shadow Files',
+  football: 'Shadow Files Football',
+};
+
+const PRODUCTION_CHANNEL_CLARIFICATION =
+  'Which channel should I use: Shadow Files or Shadow Files Football?';
+
+// Most specific phrase first. A topic mention alone is not a channel choice.
+const CHANNEL_INTENT_RULES = [
+  [
+    'football',
+    [
+      /\bshadow\s*files\s+football\b/,
+      /\bfootball\s+odessa\b/,
+      /\bodessa\s+football\b/,
+      /\bfor\s+(the\s+)?football(\s+(channel|video|one))?\b/,
+      /\b(football|soccer)\s+(channel|video)\b/,
+      /\b(create|make)\s+a\s+(football|soccer)\s+video\b/,
+      /\bthe\s+football\s+channel\b/,
+    ],
+  ],
+  [
+    'shadow-files',
+    [
+      /\bshadow\s*files\b(?!\s+football)/,
+      /\b(my\s+)?main\s+channel\b/,
+      /\b(the\s+)?general\s+channel\b/,
+      /\b(the\s+)?documentary\s+channel\b/,
+    ],
+  ],
+];
+
+function isProductionRequest(text) {
+  const lowered = String(text || '').toLowerCase();
+  return PRODUCTION_REQUEST_PHRASES.some((phrase) => lowered.includes(phrase));
+}
+
+function resolveChannelIntent(text, remembered) {
+  const normalized = String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  for (const [slug, patterns] of CHANNEL_INTENT_RULES) {
+    for (const pattern of patterns) {
+      const found = normalized.match(pattern);
+      if (found) {
+        return { slug, reason: 'explicit', matched: found[0] };
+      }
+    }
+  }
+  if (remembered === 'shadow-files' || remembered === 'football') {
+    return { slug: remembered, reason: 'remembered', matched: null };
+  }
+  return { slug: null, reason: 'none', matched: null };
+}
+
+const CHANNEL_ANSWER_ALIASES = {
+  football: 'football',
+  soccer: 'football',
+  'shadow files football': 'football',
+  'football odessa': 'football',
+  'the football channel': 'football',
+  'shadow files': 'shadow-files',
+  main: 'shadow-files',
+  general: 'shadow-files',
+  'main channel': 'shadow-files',
+  'the main channel': 'shadow-files',
+  shadow: 'shadow-files',
+};
+
+function clarificationChoice(text) {
+  const normalized = String(text || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/, '')
+    .trim();
+  return CHANNEL_ANSWER_ALIASES[normalized] || null;
+}
+
+function channelName(slug) {
+  return CHANNEL_NAMES[slug] || slug;
+}
+
+function productionChannelKey(chatId, userId) {
+  return `production/channel/${chatId}/${userId}.json`;
+}
+
+function productionPendingKey(chatId, userId) {
+  return `production/pending/${chatId}/${userId}.json`;
+}
+
+async function readJsonObject(env, key) {
+  if (!env.PUBLISHING_BUCKET) return null;
+  const object = await env.PUBLISHING_BUCKET.get(key);
+  if (!object) return null;
+  try {
+    return JSON.parse(await object.text());
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonObject(env, key, value) {
+  if (!env.PUBLISHING_BUCKET) return;
+  await env.PUBLISHING_BUCKET.put(key, JSON.stringify(value), {
+    httpMetadata: { contentType: 'application/json' },
+  });
+}
+
+async function deleteJsonObject(env, key) {
+  if (!env.PUBLISHING_BUCKET) return;
+  try {
+    await env.PUBLISHING_BUCKET.delete(key);
+  } catch {
+    // Best effort: a stale pending record only asks for a channel again.
+  }
+}
+
 async function handleAssistantMessage(env, message, updateId) {
   const chatId = String(message?.chat?.id ?? '');
   const userId = String(message?.from?.id ?? chatId);
@@ -1129,6 +1264,104 @@ async function handleAssistantMessage(env, message, updateId) {
       await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
     }
     return json({ ok: true, accepted: true, handled: 'help' });
+  }
+
+  // Production is routed deterministically before the language model, so the
+  // same words always select the same channel and an unrelated topic mention
+  // never silently changes it.
+  const updateIdText = Number.isFinite(updateId) ? String(updateId) : '';
+  const channelKey = productionChannelKey(chatId, userId);
+  const pendingKey = productionPendingKey(chatId, userId);
+  const pending = await readJsonObject(env, pendingKey);
+  let productionText = '';
+  let productionChannel = '';
+
+  if (pending && typeof pending.message === 'string') {
+    const answer = clarificationChoice(text) || resolveChannelIntent(text, null).slug;
+    if (answer) {
+      productionText = pending.message.slice(0, 4000);
+      productionChannel = answer;
+      await deleteJsonObject(env, pendingKey);
+    }
+  }
+
+  if (!productionText && isProductionRequest(text)) {
+    productionText = text;
+    await deleteJsonObject(env, pendingKey);
+    const remembered = await readJsonObject(env, channelKey);
+    const intent = resolveChannelIntent(text, remembered?.channel ?? null);
+    if (!intent.slug) {
+      await writeJsonObject(env, pendingKey, {
+        message: text.slice(0, 4000),
+        update_id: updateIdText,
+        chat_id: chatId,
+        user_id: userId,
+        created_at: new Date().toISOString(),
+      });
+      for (const chunk of splitText(PRODUCTION_CHANNEL_CLARIFICATION)) {
+        await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+      }
+      return json({ ok: true, accepted: true, handled: 'channel_clarification' });
+    }
+    productionChannel = intent.slug;
+  }
+
+  if (productionText) {
+    await writeJsonObject(env, channelKey, {
+      channel: productionChannel,
+      chat_id: chatId,
+      user_id: userId,
+      updated_at: new Date().toISOString(),
+    });
+    const requestId = updateIdText
+      ? `tg-${chatId}-${updateIdText}`
+      : `tg-${chatId}-${crypto.randomUUID()}`;
+    try {
+      const outcome = await dispatchProductionRequest(env, {
+        request_id: requestId,
+        telegram_update_id: updateIdText,
+        chat_id: chatId,
+        user_id: userId,
+        conversation_id: `telegram:${chatId}:${userId}`,
+        message: productionText,
+        operation: 'produce',
+        channel: productionChannel,
+      });
+      const payload = outcome.payload || {};
+      let reply;
+      if (payload.duplicate) {
+        reply =
+          `This request was already accepted (request ${payload.request_id}). ` +
+          'No second production job was started.';
+      } else if (payload.in_progress) {
+        reply = `This request is already running (request ${payload.request_id}).`;
+      } else {
+        reply =
+          `Production request accepted (request ${payload.request_id}) ` +
+          `for ${channelName(productionChannel)}.\n` +
+          'The video will be produced and a review package will be sent ' +
+          'when ready. No publication has been performed.';
+      }
+      for (const chunk of splitText(reply)) {
+        await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+      }
+      return json({
+        ok: true,
+        accepted: payload.accepted === true,
+        handled: 'production',
+        request_id: payload.request_id,
+        channel: productionChannel,
+      });
+    } catch (error) {
+      const code = error instanceof HttpError ? error.code : 'production_dispatch_failed';
+      for (const chunk of splitText(
+        `I could not start the production workflow (${code}). ` +
+          'The request was recorded with the exact GitHub status for the operator.',
+      )) {
+        await telegramCall(env, 'sendMessage', { chat_id: chatId, text: chunk });
+      }
+      throw error;
+    }
   }
 
   const conversationId = `telegram:${chatId}:${userId}`;
@@ -1800,8 +2033,53 @@ function githubSettings(env) {
   return { owner, repo, token, workflow, ref };
 }
 
+// GitHub can report the same rejection for different reasons. Keep the real
+// upstream status and a distinct code so the durable request record and the
+// operator see the actual cause instead of a generic "rejected".
+const GITHUB_DISPATCH_ERRORS = {
+  400: 'github_dispatch_bad_request',
+  401: 'github_dispatch_unauthorized',
+  403: 'github_dispatch_forbidden',
+  404: 'github_dispatch_workflow_not_found',
+  422: 'github_dispatch_invalid_ref_or_inputs',
+  429: 'github_dispatch_rate_limited',
+};
+
+function githubHeaders(token) {
+  return {
+    'Accept': 'application/vnd.github+json',
+    'Authorization': `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'shadow-files-worker',
+  };
+}
+
+function normalizeWorkflow(value) {
+  // The dispatch endpoint wants the workflow file name (or its numeric id),
+  // not a repository path. A configured path is reduced to its file name.
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return 'telegram_production.yml';
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  return trimmed.split('/').filter(Boolean).pop() || 'telegram_production.yml';
+}
+
+async function readGithubMessage(response) {
+  let message = '';
+  try {
+    const payload = await response.json();
+    if (payload && typeof payload.message === 'string') {
+      message = payload.message.slice(0, 300);
+    }
+  } catch {
+    message = '';
+  }
+  return message;
+}
+
 async function dispatchProductionWorkflow(env, inputs) {
-  const { owner, repo, token, workflow, ref } = githubSettings(env);
+  const { owner, repo, token } = githubSettings(env);
+  const workflow = normalizeWorkflow(env.GITHUB_WORKFLOW);
+  const ref = (env.GITHUB_REF || 'main').trim() || 'main';
   if (!owner || !repo || !token) {
     throw new HttpError(503, 'github_dispatch_not_configured');
   }
@@ -1812,28 +2090,33 @@ async function dispatchProductionWorkflow(env, inputs) {
     response = await fetch(url, {
       method: 'POST',
       headers: {
-        'Accept': 'application/vnd.github+json',
-        'Authorization': `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
+        ...githubHeaders(token),
         'Content-Type': 'application/json',
-        'User-Agent': 'shadow-files-worker',
       },
       body,
     });
   } catch {
-    throw new HttpError(502, 'github_dispatch_unreachable');
+    throw new HttpError(502, 'github_dispatch_unreachable', {
+      workflow,
+      ref,
+    });
   }
   if (response.status === 204) {
-    return { accepted: true };
+    return { accepted: true, workflow, ref };
   }
-  let detail = '';
-  try {
-    const payload = await response.json();
-    detail = typeof payload?.message === 'string' ? payload.message.slice(0, 200) : '';
-  } catch {
-    detail = '';
-  }
-  throw new HttpError(502, 'github_dispatch_failed', { github_status: response.status, detail });
+  const detail = await readGithubMessage(response);
+  const code = GITHUB_DISPATCH_ERRORS[response.status] || 'github_dispatch_failed';
+  // Preserve the upstream status; a permission or configuration fault must
+  // not look like a temporary integration outage.
+  const passthrough = [400, 401, 403, 404, 409, 422, 429].includes(response.status)
+    ? response.status
+    : 502;
+  throw new HttpError(passthrough, code, {
+    github_status: response.status,
+    detail,
+    workflow,
+    ref,
+  });
 }
 
 const PRODUCTION_CALLBACK_DEDUP_BY_ENV = new WeakMap();
@@ -2230,6 +2513,11 @@ async function handleProductionDispatch(request, env, bodyBytes) {
   } catch {
     throw new HttpError(400, 'invalid_json');
   }
+  const outcome = await dispatchProductionRequest(env, body);
+  return json(outcome.payload, outcome.status);
+}
+
+async function dispatchProductionRequest(env, body) {
   const requestId = typeof body?.request_id === 'string' ? body.request_id.trim() : '';
   const chatId = typeof body?.chat_id === 'string' ? body.chat_id.trim() : '';
   const userId = typeof body?.user_id === 'string' ? body.user_id.trim() : '';
@@ -2237,6 +2525,8 @@ async function handleProductionDispatch(request, env, bodyBytes) {
   const message = typeof body?.message === 'string' ? body.message.trim() : '';
   const operation = typeof body?.operation === 'string' ? body.operation.trim() : 'produce';
   const updateId = body?.telegram_update_id;
+  const rawChannel = typeof body?.channel === 'string' ? body.channel.trim() : '';
+  const channel = rawChannel ? requireChannel(rawChannel) : '';
 
   if (!requestId) throw new HttpError(400, 'missing_request_id');
   if (!chatId) throw new HttpError(400, 'missing_chat_id');
@@ -2264,12 +2554,15 @@ async function handleProductionDispatch(request, env, bodyBytes) {
       const priorRequestId =
         prior && typeof prior.request_id === 'string' ? prior.request_id : '';
       if (priorRequestId) {
-        return json({
-          ok: true,
-          accepted: false,
-          duplicate: true,
-          request_id: priorRequestId,
-        });
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            accepted: false,
+            duplicate: true,
+            request_id: priorRequestId,
+          },
+        };
       }
     }
   }
@@ -2297,31 +2590,46 @@ async function handleProductionDispatch(request, env, bodyBytes) {
     if (String(requestState.chat_id) !== chatId || String(requestState.user_id) !== userId) {
       throw new HttpError(409, 'request_identity_mismatch');
     }
+    if (requestState.channel && channel && requestState.channel !== channel) {
+      throw new HttpError(409, 'channel_mismatch');
+    }
     if (PRODUCTION_TERMINAL.has(requestState.status)) {
-      return json({
-        ok: true,
-        accepted: false,
-        duplicate: true,
-        request_id: requestId,
-        status: requestState.status,
-      });
+      return {
+        status: 200,
+        payload: {
+          ok: true,
+          accepted: false,
+          duplicate: true,
+          request_id: requestId,
+          status: requestState.status,
+          channel: requestState.channel ?? null,
+        },
+      };
     }
     if (
       (requestState.status === 'dispatched' || requestState.status === 'in_progress') &&
       productionLeaseActive(requestState)
     ) {
-      return json({
-        ok: true,
-        accepted: false,
-        in_progress: true,
-        request_id: requestId,
-        status: requestState.status,
-      });
+      return {
+        status: 200,
+        payload: {
+          ok: true,
+          accepted: false,
+          in_progress: true,
+          request_id: requestId,
+          status: requestState.status,
+          channel: requestState.channel ?? null,
+        },
+      };
     }
     requestState.status = 'dispatched';
     requestState.attempts = Number(requestState.attempts || 0) + 1;
     requestState.lease_expires_at = productionLeaseExpiry();
     requestState.operation = operation;
+    requestState.channel = channel || requestState.channel || null;
+    requestState.error = null;
+    requestState.error_detail = null;
+    requestState.github_status = null;
     if (updateIdText) requestState.telegram_update_id = updateIdText;
   } else {
     requestState = {
@@ -2332,7 +2640,7 @@ async function handleProductionDispatch(request, env, bodyBytes) {
       conversation_id: conversationId || `telegram:${chatId}:${userId}`,
       telegram_update_id: updateIdText,
       operation,
-      channel: null,
+      channel: channel || null,
       project_id: null,
       package_id: null,
       package_status: null,
@@ -2353,6 +2661,7 @@ async function handleProductionDispatch(request, env, bodyBytes) {
     conversation_id: conversationId || `telegram:${chatId}:${userId}`,
     message: message.slice(0, 4000),
     operation,
+    channel,
   };
 
   let result;
@@ -2363,7 +2672,12 @@ async function handleProductionDispatch(request, env, bodyBytes) {
     if (current && !PRODUCTION_TERMINAL.has(current.status)) {
       current.status = 'dispatch_failed';
       current.lease_expires_at = null;
-      current.error = String(error?.message || error).slice(0, 200);
+      // Keep the real reason: code, upstream status and GitHub's own message.
+      current.error = String(error?.code || error?.message || error).slice(0, 200);
+      current.error_detail = String(error?.extra?.detail || '').slice(0, 300);
+      current.github_status = error?.extra?.github_status ?? null;
+      current.github_workflow = error?.extra?.workflow ?? null;
+      current.github_ref = error?.extra?.ref ?? null;
       await writeProductionRequest(env, requestId, current);
     }
     throw error;
@@ -2377,12 +2691,16 @@ async function handleProductionDispatch(request, env, bodyBytes) {
     );
   }
 
-  return json({
-    ok: true,
-    accepted: result.accepted === true,
-    request_id: requestId,
-    status: 'dispatched',
-  });
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      accepted: result.accepted === true,
+      request_id: requestId,
+      channel: requestState.channel ?? null,
+      status: 'dispatched',
+    },
+  };
 }
 
 async function handleProductionRequestRead(request, env, requestId) {
@@ -2514,6 +2832,79 @@ async function handleProductionRequestProgress(request, env, bodyBytes, requestI
   });
 }
 
+/* -------------------------------------------------------- diagnostics */
+
+// Read-only report of the dispatch configuration. It never returns a secret:
+// only booleans, status codes, scope names and GitHub's public metadata.
+async function handleProductionDiagnostics(request, env) {
+  await verifyCallback(request, env, new Uint8Array(0));
+  const { owner, repo, token } = githubSettings(env);
+  const workflow = normalizeWorkflow(env.GITHUB_WORKFLOW);
+  const ref = (env.GITHUB_REF || 'main').trim() || 'main';
+  const report = {
+    ok: true,
+    configured: {
+      owner: Boolean(owner),
+      repo: Boolean(repo),
+      token: Boolean(token),
+      workflow,
+      ref,
+    },
+    bucket_bound: Boolean(env.PUBLISHING_BUCKET),
+    callback_secret_configured: Boolean(callbackSecret(env)),
+    telegram_configured: Boolean(env.TELEGRAM_TOKEN && env.TELEGRAM_CHAT_ID),
+    github: null,
+  };
+  if (!owner || !repo || !token) {
+    return json(report);
+  }
+  const headers = githubHeaders(token);
+  const checks = {};
+  try {
+    const repository = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+      { headers },
+    );
+    checks.repository = {
+      status: repository.status,
+      accepted: repository.ok,
+      // Scope names are not secret; they show whether Actions write exists.
+      token_scopes: repository.headers.get('x-oauth-scopes') || '',
+    };
+    const workflowResponse = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
+        `/actions/workflows/${encodeURIComponent(workflow)}`,
+      { headers },
+    );
+    let workflowBody = {};
+    try {
+      workflowBody = await workflowResponse.json();
+    } catch {
+      workflowBody = {};
+    }
+    checks.workflow = {
+      status: workflowResponse.status,
+      accepted: workflowResponse.ok,
+      id: workflowBody?.id ?? null,
+      path: workflowBody?.path ?? null,
+      state: workflowBody?.state ?? null,
+    };
+    const refResponse = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
+        `/git/ref/heads/${encodeURIComponent(ref)}`,
+      { headers },
+    );
+    checks.ref = { status: refResponse.status, accepted: refResponse.ok };
+    report.dispatch_permission_ok = Boolean(
+      checks.repository.accepted && checks.workflow.accepted,
+    );
+  } catch {
+    checks.error = 'github_unreachable';
+  }
+  report.github = checks;
+  return json(report);
+}
+
 /* ------------------------------------------------------------------ router */
 
 async function route(request, env) {
@@ -2580,6 +2971,9 @@ async function route(request, env) {
       bodyBytes,
       productionProgressMatch[1],
     );
+  }
+  if (request.method === 'GET' && path === '/v1/production/diagnostics') {
+    return handleProductionDiagnostics(request, env);
   }
   if (request.method === 'POST' && path === '/v1/production/dispatch') {
     return handleProductionDispatch(request, env, bodyBytes);

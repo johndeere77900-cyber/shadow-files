@@ -860,13 +860,16 @@ const CONVERSATION = `telegram:${CHAT}:${USER}`;
 const REQUEST_KEY = 'production/req-9/request.json';
 const METADATA_KEY = 'packages/shadow-files/pkg-0001-aaaa/metadata.json';
 
-function installGitHub({ status = 204 } = {}) {
+function installGitHub({ status = 204, message = '', scopes = '' } = {}) {
   const calls = [];
   const original = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     if (String(url).startsWith('https://api.github.com/')) {
       calls.push({ url: String(url), body: init.body });
-      return new Response(null, { status });
+      return new Response(message ? JSON.stringify({ message }) : null, {
+        status,
+        headers: scopes ? { 'x-oauth-scopes': scopes } : {},
+      });
     }
     return original(url, init);
   };
@@ -876,6 +879,89 @@ function installGitHub({ status = 204 } = {}) {
       globalThis.fetch = original;
     },
   };
+}
+
+// One mock for both GitHub and Telegram so nesting is not required.
+function installNetwork({ githubStatus = 204, githubMessage = '', scopes = '' } = {}) {
+  const githubCalls = [];
+  const telegramCalls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const text = String(url);
+    if (text.startsWith('https://api.github.com/')) {
+      githubCalls.push({ url: text, body: init.body });
+      return new Response(githubMessage ? JSON.stringify({ message: githubMessage }) : null, {
+        status: githubStatus,
+        headers: scopes ? { 'x-oauth-scopes': scopes } : {},
+      });
+    }
+    if (text.startsWith('https://telegram.test/')) {
+      const method = text.split('/').pop();
+      const fields = {};
+      if (init.body instanceof FormData) {
+        for (const [name, value] of init.body.entries()) {
+          if (typeof value === 'string') fields[name] = value;
+        }
+      } else if (typeof init.body === 'string') {
+        try {
+          Object.assign(fields, JSON.parse(init.body));
+        } catch {
+          fields.raw = init.body;
+        }
+      }
+      telegramCalls.push({ method, fields });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 2000 + telegramCalls.length } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return original(url, init);
+  };
+  return {
+    githubCalls,
+    telegramCalls,
+    restore: () => {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+function telegramUpdate(text, updateId) {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: updateId,
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: Number(CHAT), type: 'private' },
+      from: { id: Number(USER) },
+      text,
+    },
+  };
+}
+
+function webhookRequest(update) {
+  return new Request('https://worker.test/v1/telegram/webhook', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-telegram-bot-api-secret-token': 'hook-secret',
+    },
+    body: JSON.stringify(update),
+  });
+}
+
+function webhookEnv(overrides = {}) {
+  return makeEnv({
+    TELEGRAM_WEBHOOK_SECRET: 'hook-secret',
+    GITHUB_OWNER: 'owner',
+    GITHUB_REPO: 'repo',
+    GITHUB_TOKEN: 'ghp_TEST_TOKEN_DO_NOT_LEAK',
+    ...overrides,
+  });
+}
+
+function dispatchInputs(network, index = 0) {
+  return JSON.parse(network.githubCalls[index].body).inputs;
 }
 
 function readObject(env, key) {
@@ -1180,4 +1266,150 @@ test('callbacks for unknown requests are refused', async () => {
   );
   assert.equal(response.status, 409);
   assert.equal((await response.json()).error, 'unknown_request');
+});
+
+test('telegram production requests select the channel from ordinary language', async () => {
+  const env = webhookEnv();
+  const network = installNetwork();
+  try {
+    const first = await worker.fetch(
+      webhookRequest(telegramUpdate('Make a video for Shadow Files about AI.', 1001)),
+      env,
+    );
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).handled, 'production');
+    assert.equal(dispatchInputs(network, 0).channel, 'shadow-files');
+
+    await worker.fetch(
+      webhookRequest(
+        telegramUpdate('Now make a video for football about the latest news.', 1002),
+      ),
+      env,
+    );
+    assert.equal(dispatchInputs(network, 1).channel, 'football');
+
+    // An explicit basketball... football topic must not override Shadow Files.
+    await worker.fetch(
+      webhookRequest(
+        telegramUpdate('Make a video for Shadow Files about the history of football.', 1003),
+      ),
+      env,
+    );
+    assert.equal(dispatchInputs(network, 2).channel, 'shadow-files');
+    assert.equal(network.githubCalls.length, 3);
+    assert.ok(
+      network.telegramCalls.some((call) =>
+        String(call.fields.text || '').includes('Shadow Files Football'),
+      ),
+    );
+  } finally {
+    network.restore();
+  }
+});
+
+test('an unclear production request asks once and uses the answer', async () => {
+  const env = webhookEnv();
+  const network = installNetwork();
+  try {
+    await worker.fetch(
+      webhookRequest(telegramUpdate('Make a video about a cold case.', 2001)),
+      env,
+    );
+    assert.equal(network.githubCalls.length, 0);
+    assert.ok(
+      network.telegramCalls.some((call) =>
+        String(call.fields.text || '').includes('Which channel'),
+      ),
+    );
+
+    await worker.fetch(webhookRequest(telegramUpdate('football', 2002)), env);
+    assert.equal(network.githubCalls.length, 1);
+    const inputs = dispatchInputs(network, 0);
+    assert.equal(inputs.channel, 'football');
+    assert.equal(inputs.message, 'Make a video about a cold case.');
+  } finally {
+    network.restore();
+  }
+});
+
+test('a rejected dispatch keeps the GitHub status and message', async () => {
+  const env = webhookEnv();
+  const network = installNetwork({
+    githubStatus: 403,
+    githubMessage: 'Resource not accessible by integration',
+  });
+  try {
+    const response = await worker.fetch(
+      await signedRequest('POST', '/v1/production/dispatch', {
+        body: dispatchBody({ request_id: 'req-rejected', channel: 'football' }),
+      }),
+      env,
+    );
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.equal(body.error, 'github_dispatch_forbidden');
+    assert.equal(body.github_status, 403);
+    assert.equal(body.detail, 'Resource not accessible by integration');
+    assert.ok(!JSON.stringify(body).includes('ghp_TEST_TOKEN'));
+
+    const state = readObject(env, 'production/req-rejected/request.json');
+    assert.equal(state.status, 'dispatch_failed');
+    assert.equal(state.error, 'github_dispatch_forbidden');
+    assert.equal(state.github_status, 403);
+    assert.equal(state.error_detail, 'Resource not accessible by integration');
+
+    // A retry of the same request is allowed and does not look terminal.
+    assert.equal(state.lease_expires_at, null);
+  } finally {
+    network.restore();
+  }
+});
+
+test('a workflow path is reduced to its file name before dispatch', async () => {
+  const env = makeEnv({
+    GITHUB_OWNER: 'owner',
+    GITHUB_REPO: 'repo',
+    GITHUB_TOKEN: 'token',
+    GITHUB_WORKFLOW: '.github/workflows/telegram_production.yml',
+    GITHUB_REF: 'main',
+  });
+  const github = installGitHub();
+  try {
+    const response = await worker.fetch(
+      await signedRequest('POST', '/v1/production/dispatch', { body: dispatchBody() }),
+      env,
+    );
+    assert.equal(response.status, 200);
+    assert.ok(
+      github.calls[0].url.endsWith('/actions/workflows/telegram_production.yml/dispatches'),
+    );
+  } finally {
+    github.restore();
+  }
+});
+
+test('diagnostics report configuration without secrets', async () => {
+  const env = makeEnv({
+    GITHUB_OWNER: 'owner',
+    GITHUB_REPO: 'repo',
+    GITHUB_TOKEN: 'ghp_TEST_TOKEN_DO_NOT_LEAK',
+    SHADOW_CALLBACK_SECRET: 'callback-secret',
+  });
+  const network = installNetwork({ githubStatus: 200, scopes: 'repo, workflow' });
+  try {
+    const request = await signedRequest('GET', '/v1/production/diagnostics', {
+      secret: 'callback-secret',
+    });
+    const response = await worker.fetch(request, env);
+    assert.equal(response.status, 200);
+    const text = await response.clone().text();
+    assert.ok(!text.includes('ghp_TEST_TOKEN'));
+    assert.ok(!text.includes('callback-secret'));
+    const body = JSON.parse(text);
+    assert.equal(body.configured.token, true);
+    assert.equal(body.github.repository.status, 200);
+    assert.equal(body.github.repository.token_scopes, 'repo, workflow');
+  } finally {
+    network.restore();
+  }
 });

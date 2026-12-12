@@ -108,9 +108,16 @@ class QualityController:
                 )
             )
         elif probe and probe.has_audio:
+            # The renderer always writes an audio stream, using a silent
+            # placeholder when no narration audio exists. An audio stream is
+            # therefore not proof of speech, and this check says so.
             checks.append(
                 QualityCheck(
-                    "audio.presence", PASS, "audio stream present"
+                    "audio.presence",
+                    PASS,
+                    "audio stream present, but no narration audio was supplied: "
+                    "the stream is the renderer's silent placeholder and does "
+                    "not prove speech",
                 )
             )
         else:

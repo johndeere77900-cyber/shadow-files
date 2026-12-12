@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "channel": "football",
+  "overrides": [
+    {
+      "override_id": "european-cup-first-match-uefa-attribution",
+      "document_slug": "european-cup-origins",
+      "source_uri": "https://www.uefa.com/uefachampionsleague/news/0268-121578ca9f2b-3ebc8c09202b-1000--setting-the-standard-for-club-football",
+      "source_sha256": "921a46c49f70e5503e4a58b048444228cc95e6707c3ae19dff165aff28244990",
+      "claim_sha256": "3df2fb0e5bc8d66140648644bb76c43a45177ffa99c0f1015cf9878f198cedda",
+      "statement_excerpt": "The opening match was a 3-3 first-leg draw between Sporting CP and FK Partizan in Lisbon.",
+      "previous_claim_type": "UNVERIFIED",
+      "claim_type": "VERIFIED",
+      "rationale": "This sentence continues the paragraph that opens with 'According to UEFA', so the attribution covers it. The classifier left the continuation UNVERIFIED because the marker is in the previous sentence. The score and the venue are stated by the cited UEFA article.",
+      "reviewer": "Football editorial desk (project maintainer role)",
+      "reviewed_at": "2026-12-12",
+      "supporting_evidence": [
+        "https://www.uefa.com/uefachampionsleague/news/0268-121578ca9f2b-3ebc8c09202b-1000--setting-the-standard-for-club-football"
+      ],
+      "approval": {
+        "approved_by": "Football editorial desk (project maintainer role)",
+        "approved_at": "2026-12-12"
+      }
+    }
+  ]
+}

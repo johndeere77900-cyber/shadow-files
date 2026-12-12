@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "channel": "shadow-files",
+  "overrides": [
+    {
+      "override_id": "somerton-cause-of-death-is-reported-speech",
+      "document_slug": "somerton-man-discovery",
+      "source_uri": "https://www.abc.net.au/news/2021-05-19/six-clues-that-have-failed-to-solve-the-somerton-man-mystery/100148922",
+      "source_sha256": "cc589d7a839c8b8ace7baa59c44522fd671f1903237be672e87e2da1a4c07ddf",
+      "claim_sha256": "8b0daa8f238acf188b6a9f5d94ef7dc8d3478cf17fd951869c194c30f602f0b3",
+      "statement_excerpt": "They agreed the death was probably caused by poison, but the Deputy Government Analyst tested the stomach contents and identified no poison.",
+      "previous_claim_type": "OPINION",
+      "claim_type": "UNVERIFIED",
+      "rationale": "The sentence reports what the 1949 inquest witnesses agreed and what the Deputy Government Analyst tested. It is attributed reported speech, not a personal opinion, and the cause of death stays unproven.",
+      "reviewer": "Shadow Files editorial desk (project maintainer role)",
+      "reviewed_at": "2026-12-12",
+      "supporting_evidence": [
+        "https://www.abc.net.au/news/2021-05-19/six-clues-that-have-failed-to-solve-the-somerton-man-mystery/100148922"
+      ]
+    },
+    {
+      "override_id": "somerton-no-wallet-or-papers-abc-attribution",
+      "document_slug": "somerton-man-discovery",
+      "source_uri": "https://www.abc.net.au/news/2021-05-19/six-clues-that-have-failed-to-solve-the-somerton-man-mystery/100148922",
+      "source_sha256": "cc589d7a839c8b8ace7baa59c44522fd671f1903237be672e87e2da1a4c07ddf",
+      "claim_sha256": "1fd1bb8814b71ea7493d91698da23ef20c0ce9845d1660c499014ebce3597aad",
+      "statement_excerpt": "The man carried no wallet or papers, the labels had been removed from his clothes, and police had no immediate clue to his identity.",
+      "previous_claim_type": "UNVERIFIED",
+      "claim_type": "VERIFIED",
+      "rationale": "This sentence continues the paragraph that opens with 'According to ABC News'. The attribution marker sits in the previous sentence, so the deterministic classifier left the continuation UNVERIFIED. Editorial review confirms the attribution covers this sentence.",
+      "reviewer": "Shadow Files editorial desk (project maintainer role)",
+      "reviewed_at": "2026-12-12",
+      "supporting_evidence": [
+        "https://www.abc.net.au/news/2021-05-19/six-clues-that-have-failed-to-solve-the-somerton-man-mystery/100148922"
+      ],
+      "approval": {
+        "approved_by": "Shadow Files editorial desk (project maintainer role)",
+        "approved_at": "2026-12-12"
+      }
+    }
+  ]
+}
