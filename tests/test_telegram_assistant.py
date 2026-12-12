@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 from app.telegram.assistant import TelegramAssistant
 from app.telegram.conversation_memory import UpdateDeduplicator
 from app.telegram.messages import IncomingMessage
+from app.telegram.tools import TelegramAssistantTools, ToolResult
 from shadow_platform.ai import CloudflareAIChatClient, AIServiceError
 
 
@@ -29,6 +30,22 @@ class FakeAI:
             conversation_id=kwargs["conversation_id"],
             actions=[AIChatAction(name=a["name"], description=a.get("desc", ""), requires_confirmation=a.get("rc", True)) for a in self.actions],
             requires_confirmation=self.requires_confirmation,
+        )
+
+
+class RecordingTools(TelegramAssistantTools):
+    """Record production dispatch calls without touching Cloudflare."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def dispatch_production(self, **kwargs):
+        self.calls.append(kwargs)
+        return ToolResult(
+            "dispatch_production",
+            True,
+            {"request_id": kwargs.get("request_id"), "accepted": True},
         )
 
 
@@ -130,6 +147,52 @@ class TelegramAssistantTests(unittest.TestCase):
         resp = assistant.handle_message(self._msg("hi"))
         self.assertTrue(resp.failed)
         self.assertIn("not configured", resp.messages[0].text.lower())
+
+    def test_production_selects_channel_from_natural_language(self):
+        tools = RecordingTools()
+        assistant = TelegramAssistant(tools=tools, authorized_chat_id="123")
+
+        assistant.handle_message(
+            self._msg("Make a video for Shadow Files about artificial intelligence.")
+        )
+        self.assertEqual(tools.calls[-1]["channel"], "shadow-files")
+
+        assistant.handle_message(
+            self._msg("Now make a video for football about the latest football news.")
+        )
+        self.assertEqual(tools.calls[-1]["channel"], "football")
+
+        assistant.handle_message(
+            self._msg("Make a video for Shadow Files about the history of football.")
+        )
+        self.assertEqual(tools.calls[-1]["channel"], "shadow-files")
+
+    def test_football_odessa_routes_to_football(self):
+        tools = RecordingTools()
+        assistant = TelegramAssistant(tools=tools, authorized_chat_id="123")
+        assistant.handle_message(self._msg("I want a video for Football Odessa."))
+        self.assertEqual(tools.calls[-1]["channel"], "football")
+
+    def test_unclear_request_asks_once_then_uses_answer(self):
+        tools = RecordingTools()
+        assistant = TelegramAssistant(tools=tools, authorized_chat_id="123")
+        first = assistant.handle_message(self._msg("Make a video about a cold case."))
+        self.assertIn("Which channel", first.messages[0].text)
+        self.assertEqual(tools.calls, [])
+
+        second = assistant.handle_message(self._msg("football"))
+        self.assertNotIn("Which channel", second.messages[0].text)
+        self.assertEqual(tools.calls[-1]["channel"], "football")
+        self.assertEqual(
+            tools.calls[-1]["message"], "Make a video about a cold case."
+        )
+
+    def test_remembered_channel_used_for_follow_up(self):
+        tools = RecordingTools()
+        assistant = TelegramAssistant(tools=tools, authorized_chat_id="123")
+        assistant.handle_message(self._msg("Create a football video about derbies."))
+        assistant.handle_message(self._msg("Make a video about the latest transfer news."))
+        self.assertEqual(tools.calls[-1]["channel"], "football")
 
 
 if __name__ == "__main__":

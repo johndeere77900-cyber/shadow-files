@@ -79,7 +79,42 @@ through `app.telegram_production` and reports completion through the
 authenticated callback `POST /v1/production/callback`.
 
 Inputs: `request_id`, `telegram_update_id`, `chat_id`, `user_id`,
-`conversation_id`, `message`, `operation`.
+`conversation_id`, `message`, `operation`, `channel`.
+
+### Channel routing
+
+Production requests are routed before the language model by a deterministic
+application resolver (`shadow_platform/channel_routing.py` in Python and the
+same rules in the Worker). The same words therefore always select the same
+channel.
+
+| Owner says | Channel |
+| --- | --- |
+| "Make a video for Shadow Files." | `shadow-files` |
+| "Create a new Shadow Files video." | `shadow-files` |
+| "Make a video for my main channel." | `shadow-files` |
+| "Make a video for football." | `football` |
+| "Create a football video." | `football` |
+| "Make a video for Shadow Files Football." | `football` |
+| "Make a video for the football channel." | `football` |
+| "Make a video for Football Odessa." | `football` |
+| "Make a video for Shadow Files about the history of football." | `shadow-files` |
+
+Rules:
+
+- an explicit channel phrase always wins over a topic mention;
+- "Football Odessa" is a football-channel phrase, not a place lookup;
+- a topic mention alone ("a video about football") is not a channel choice;
+- the channel chosen earlier in the conversation is reused for a follow-up
+  request that names no channel;
+- when nothing establishes a channel, the assistant asks one question
+  ("Which channel should I use: Shadow Files or Shadow Files Football?") and
+  keeps the request. The next message that names a channel runs that saved
+  request.
+
+The resolved slug is stored on the durable request record, passed to the
+workflow, claimed by the runner and stored in the project, package and R2
+path. A suspended or unknown channel fails closed.
 
 Concurrency is keyed by `request_id`. The workflow fails closed unless
 `SHADOW_TELEGRAM_AUTHORIZED_CHAT_ID` and `SHADOW_TELEGRAM_AUTHORIZED_USER_ID`
@@ -160,6 +195,29 @@ real transition to `completed`/`failed` notifies Telegram; no signed tokens
 are logged. Autonomous publishing remains false throughout; completion means
 a review package is ready.
 
+### GitHub dispatch diagnostics
+
+A rejected workflow dispatch keeps its real cause in the request record:
+`error` (for example `github_dispatch_forbidden`), `error_detail` (GitHub's
+own sanitized `message`), `github_status`, `github_workflow` and `github_ref`.
+A configured workflow path is reduced to its file name before it is sent.
+Permanent statuses (400, 401, 403, 404, 409, 422, 429) are returned to the
+caller instead of every failure becoming one generic code.
+
+`GET /v1/production/diagnostics` uses the same HMAC convention and returns a
+read-only report: whether the owner, repo, token, bucket, callback secret and
+Telegram values are configured; the repository and workflow status codes; the
+workflow path and state; the ref status; and the token scope names. It never
+returns a secret value.
+
+### Production preflight
+
+The runner checks `video.render` (FFmpeg), `image.compose` (Pillow) and the
+channel's research baseline before it starts production. A missing capability
+or an empty research library fails the request with a precise reason instead
+of a long render that cannot finish. A run with no local voice model renders a
+silent review video and says so; it does not claim narration.
+
 ## Authoritative production path
 
 Cloudflare is the single authoritative Telegram ingress and message-processing
@@ -205,6 +263,7 @@ Only these application operations are exposed to the assistant:
 - `check_publishing_status` (read-only)
 - `retrieve_documentation` (grounded in indexed Shadow Files knowledge)
 - `prepare_publishing_action` (review payload only)
+- `dispatch_production` (starts a review-package production; never publishes)
 
 Model output never executes SQL, code, HTTP requests or publishing. Package IDs,
 channel names and callback data from model output are never trusted without
