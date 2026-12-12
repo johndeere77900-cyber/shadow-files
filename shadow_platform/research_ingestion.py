@@ -101,6 +101,8 @@ class IngestionReport:
     overrides_applied: int = 0
     overrides_unchanged: int = 0
     overrides_stale: int = 0
+    overrides_revoked: int = 0
+    overrides_needs_review: int = 0
     overrides: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
 
@@ -115,6 +117,8 @@ class IngestionReport:
             "overrides_applied": self.overrides_applied,
             "overrides_unchanged": self.overrides_unchanged,
             "overrides_stale": self.overrides_stale,
+            "overrides_revoked": self.overrides_revoked,
+            "overrides_needs_review": self.overrides_needs_review,
             "overrides": self.overrides,
             "sources": self.sources,
         }
@@ -323,6 +327,8 @@ def ingest_channel(
     report.overrides_applied = overrides.applied
     report.overrides_unchanged = overrides.unchanged
     report.overrides_stale = overrides.stale
+    report.overrides_revoked = overrides.revoked
+    report.overrides_needs_review = overrides.needs_review
     report.overrides = [outcome.as_dict() for outcome in overrides.outcomes]
 
     services.audit.record(
@@ -339,10 +345,22 @@ def ingest_channel(
             "overrides_applied": report.overrides_applied,
             "overrides_unchanged": report.overrides_unchanged,
             "overrides_stale": report.overrides_stale,
+            "overrides_revoked": report.overrides_revoked,
+            "overrides_needs_review": report.overrides_needs_review,
             "stale_overrides": [
                 outcome["override_id"]
                 for outcome in report.overrides
                 if outcome["status"] == "stale"
+            ],
+            "revoked_overrides": [
+                outcome["override_id"]
+                for outcome in report.overrides
+                if outcome["status"] == "revoked"
+            ],
+            "needs_review_overrides": [
+                outcome["override_id"]
+                for outcome in report.overrides
+                if outcome["status"] == "needs_review"
             ],
             "sources": [source["slug"] for source in report.sources],
         },

@@ -505,5 +505,302 @@ class FreshDatabaseReconstructionTests(unittest.TestCase):
         self.assertIsNone(reviews_root_for(Path(tempfile.mkdtemp())))
 
 
+class OverrideRevocationTests(PlatformTestCase):
+    """A correction removed from Git must stop having an effect."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        base = Path(self._tmpdir.name)
+        self.sources = base / "sources"
+        self.reviews = base / "reviews"
+        _write_source(self.sources, "shadow-files", "alpha", "Alpha")
+        _write_source(self.sources, "shadow-files", "gamma", "Gamma")
+        _write_source(self.sources, "football", "beta", "Beta")
+        self._ingest()
+        self._ingest("football")
+
+    def _ingest(self, slug: str = "shadow-files"):
+        channel = self.services.channels.get_by_slug(slug)
+        return ingest_channel(
+            self.services,
+            self.services.channels.scope(channel.channel_id),
+            root=self.sources,
+            reviews_root=self.reviews,
+        )
+
+    def _claims(self, slug: str = "shadow-files", source_slug: str = "alpha"):
+        channel = self.services.channels.get_by_slug(slug)
+        scope = self.services.channels.scope(channel.channel_id)
+        document = [
+            item
+            for item in self.services.research.list_documents(scope)
+            if item.meta.get("source_slug") == source_slug
+        ][0]
+        return self.services.research.claims(
+            scope, document_id=document.document_id
+        )
+
+    def _record(
+        self,
+        source_slug: str = "alpha",
+        channel_slug: str = "shadow-files",
+        *,
+        claim_type: str = "CONFLICTING",
+        override_id: str = "test-override",
+    ) -> dict:
+        channel = self.services.channels.get_by_slug(channel_slug)
+        scope = self.services.channels.scope(channel.channel_id)
+        document = [
+            item
+            for item in self.services.research.list_documents(scope)
+            if item.meta.get("source_slug") == source_slug
+        ][0]
+        claim = self.services.research.claims(
+            scope, document_id=document.document_id
+        )[0]
+        return _override(
+            override_id=override_id,
+            document_slug=source_slug,
+            source_sha256=content_digest(document.text),
+            claim_sha256=statement_digest(claim.statement),
+            claim_type=claim_type,
+        )
+
+    def _actions(self) -> list[str]:
+        return [
+            event.action
+            for event in self.services.audit.recent(
+                channel_id=self.doc_scope.channel_id, limit=200
+            )
+        ]
+
+    def test_removed_override_is_revoked_and_a_listed_one_stays(self) -> None:
+        alpha_baseline = self._claims()[0].claim_type
+        gamma_baseline = self._claims(source_slug="gamma")[0].claim_type
+        _write_review(
+            self.reviews,
+            "shadow-files",
+            [self._record("alpha"), self._record("gamma", override_id="gamma-override")],
+        )
+        first = self._ingest()
+        self.assertEqual(first.overrides_applied, 2)
+        self.assertEqual(self._claims()[0].claim_type, "CONFLICTING")
+
+        # Git keeps only the gamma correction; the alpha correction is gone.
+        _write_review(
+            self.reviews,
+            "shadow-files",
+            [self._record("gamma", override_id="gamma-override")],
+        )
+        second = self._ingest()
+        self.assertEqual(second.overrides_applied, 0)
+        self.assertEqual(second.overrides_revoked, 1)
+        self.assertEqual(second.overrides_unchanged, 1)
+
+        restored = self._claims()[0]
+        self.assertEqual(restored.claim_type, alpha_baseline)
+        self.assertEqual(restored.original_claim_type, alpha_baseline)
+        self.assertIsNone(restored.override_id)
+
+        kept = self._claims(source_slug="gamma")[0]
+        self.assertEqual(kept.claim_type, "CONFLICTING")
+        self.assertEqual(kept.override_id, "gamma-override")
+        self.assertEqual(kept.original_claim_type, gamma_baseline)
+
+        revoked = [
+            event
+            for event in self.services.audit.recent(
+                channel_id=self.doc_scope.channel_id, limit=200
+            )
+            if event.action == "research.editorial_override_revoked"
+        ]
+        self.assertEqual(len(revoked), 1)
+        detail = revoked[0].detail
+        self.assertEqual(detail["override_id"], "test-override")
+        self.assertEqual(detail["revoked_claim_type"], "CONFLICTING")
+        self.assertEqual(detail["restored_claim_type"], alpha_baseline)
+        self.assertEqual(detail["original_claim_type"], alpha_baseline)
+        self.assertTrue(detail["revoked_by"])
+        self.assertTrue(detail["reason"])
+
+        # A further run is idempotent: nothing is revoked twice.
+        third = self._ingest()
+        self.assertEqual(third.overrides_revoked, 0)
+        self.assertEqual(third.overrides_unchanged, 1)
+        self.assertEqual(self._claims()[0].claim_type, alpha_baseline)
+
+    def test_empty_review_file_revokes_the_override(self) -> None:
+        baseline = self._claims()[0].claim_type
+        _write_review(self.reviews, "shadow-files", [self._record("alpha")])
+        self.assertEqual(self._ingest().overrides_applied, 1)
+        self.assertEqual(self._claims()[0].claim_type, "CONFLICTING")
+
+        _write_review(self.reviews, "shadow-files", [])
+        report = self._ingest()
+        self.assertEqual(report.overrides_revoked, 1)
+        self.assertEqual(report.overrides_applied, 0)
+        claim = self._claims()[0]
+        self.assertEqual(claim.claim_type, baseline)
+        self.assertIsNone(claim.override_id)
+        self.assertIn("research.editorial_override_revoked", self._actions())
+
+        # A missing review file is not a licence to keep an obsolete override.
+        (self.reviews / "shadow-files" / "claims.json").unlink()
+        again = self._ingest()
+        self.assertEqual(again.overrides_revoked, 0)
+        self.assertEqual(self._claims()[0].claim_type, baseline)
+
+    def test_malformed_review_file_fails_closed_and_keeps_the_override(
+        self,
+    ) -> None:
+        baseline = self._claims()[0].claim_type
+        _write_review(self.reviews, "shadow-files", [self._record("alpha")])
+        self._ingest()
+        (self.reviews / "shadow-files" / "claims.json").write_text(
+            "{not json", encoding="utf-8"
+        )
+        with self.assertRaises(EditorialOverrideError):
+            self._ingest()
+        claim = self._claims()[0]
+        self.assertEqual(claim.claim_type, "CONFLICTING")
+        self.assertEqual(claim.override_id, "test-override")
+        self.assertEqual(claim.original_claim_type, baseline)
+
+    def test_revocation_does_not_cross_channels(self) -> None:
+        football_baseline = self._claims("football", "beta")[0].claim_type
+        _write_review(self.reviews, "shadow-files", [self._record("alpha")])
+        _write_review(
+            self.reviews,
+            "football",
+            [
+                self._record(
+                    "beta",
+                    channel_slug="football",
+                    override_id="football-override",
+                )
+            ],
+        )
+        self.assertEqual(self._ingest().overrides_applied, 1)
+        self.assertEqual(self._ingest("football").overrides_applied, 1)
+
+        _write_review(self.reviews, "shadow-files", [])
+        report = self._ingest()
+        self.assertEqual(report.overrides_revoked, 1)
+        self.assertEqual(self._claims()[0].claim_type, self._claims()[0].original_claim_type)
+
+        football_claim = self._claims("football", "beta")[0]
+        self.assertEqual(football_claim.claim_type, "CONFLICTING")
+        self.assertEqual(football_claim.override_id, "football-override")
+        self.assertEqual(football_claim.original_claim_type, football_baseline)
+
+        second = self._ingest("football")
+        self.assertEqual(second.overrides_revoked, 0)
+        self.assertEqual(second.overrides_unchanged, 1)
+        self.assertEqual(self._claims("football", "beta")[0].claim_type, "CONFLICTING")
+
+    def test_revocation_does_not_use_a_changed_source(self) -> None:
+        _write_review(self.reviews, "shadow-files", [self._record("alpha")])
+        self.assertEqual(self._ingest().overrides_applied, 1)
+
+        # The body changes, so a new document is stored and the old one is
+        # superseded. The removed correction must not move to the new claim.
+        _write_source(self.sources, "shadow-files", "alpha", "Replacement")
+        _write_review(self.reviews, "shadow-files", [])
+        report = self._ingest()
+        self.assertEqual(report.documents_superseded, 1)
+        self.assertEqual(report.overrides_revoked, 0)
+        self.assertEqual(report.overrides_needs_review, 1)
+        self.assertNotEqual(self._claims()[0].claim_type, "CONFLICTING")
+        for claim in self.services.research.claims(self.doc_scope):
+            self.assertNotEqual(claim.claim_type, "CONFLICTING")
+        self.assertIn(
+            "research.editorial_override_needs_review", self._actions()
+        )
+
+    def test_withdrawn_source_is_reviewed_then_restored_safely(self) -> None:
+        baseline = self._claims()[0].claim_type
+        _write_review(self.reviews, "shadow-files", [self._record("alpha")])
+        self.assertEqual(self._ingest().overrides_applied, 1)
+
+        (self.sources / "shadow-files" / "alpha.md").unlink()
+        _write_review(self.reviews, "shadow-files", [])
+        report = self._ingest()
+        self.assertEqual(report.overrides_revoked, 0)
+        self.assertEqual(report.overrides_needs_review, 1)
+        withdrawn = self._claims()[0]
+        self.assertEqual(withdrawn.claim_type, "OUTDATED")
+        self.assertEqual(withdrawn.override_id, "test-override")
+
+        # The source returns: the revoked correction is restored to the
+        # classifier's result, never reapplied.
+        _write_source(self.sources, "shadow-files", "alpha", "Alpha")
+        back = self._ingest()
+        self.assertEqual(back.overrides_revoked, 1)
+        claim = self._claims()[0]
+        self.assertEqual(claim.claim_type, baseline)
+        self.assertIsNone(claim.override_id)
+
+
+class RevocationReconstructionTests(unittest.TestCase):
+    def test_removed_override_does_not_return_after_a_database_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sources = base / "sources"
+            reviews = base / "reviews"
+            _write_source(sources, "shadow-files", "alpha", "Alpha")
+
+            first = _build_services(base / "first")
+            try:
+                scope = _scope(first, "shadow-files")
+                ingest_channel(first, scope, root=sources, reviews_root=reviews)
+                baseline = first.research.claims(scope)[0].claim_type
+                document = first.research.list_documents(scope)[0]
+                claim = first.research.claims(
+                    scope, document_id=document.document_id
+                )[0]
+                _write_review(
+                    reviews,
+                    "shadow-files",
+                    [
+                        _override(
+                            document_slug="alpha",
+                            source_sha256=content_digest(document.text),
+                            claim_sha256=statement_digest(claim.statement),
+                            claim_type="CONFLICTING",
+                        )
+                    ],
+                )
+                applied = ingest_channel(
+                    first, scope, root=sources, reviews_root=reviews
+                )
+                self.assertEqual(applied.overrides_applied, 1)
+                self.assertEqual(first.research.claims(scope)[0].claim_type, "CONFLICTING")
+
+                _write_review(reviews, "shadow-files", [])
+                revoked = ingest_channel(
+                    first, scope, root=sources, reviews_root=reviews
+                )
+                self.assertEqual(revoked.overrides_revoked, 1)
+                self.assertEqual(first.research.claims(scope)[0].claim_type, baseline)
+            finally:
+                first.connection.close()
+
+            shutil.rmtree(base / "first")
+
+            second = _build_services(base / "second")
+            try:
+                scope = _scope(second, "shadow-files")
+                report = ingest_channel(second, scope, root=sources, reviews_root=reviews)
+                self.assertEqual(report.overrides_applied, 0)
+                self.assertEqual(report.overrides_revoked, 0)
+                claim = second.research.claims(scope)[0]
+                self.assertEqual(claim.claim_type, baseline)
+                self.assertIsNone(claim.override_id)
+            finally:
+                second.connection.close()
+
+
 if __name__ == "__main__":
     unittest.main()

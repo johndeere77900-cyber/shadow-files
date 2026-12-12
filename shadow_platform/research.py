@@ -571,6 +571,59 @@ class ResearchLibrary:
         self._connection.commit()
         return self.get_claim(scope, claim_id), True
 
+    def claims_with_editorial_override(
+        self, scope: ChannelScope, *, limit: int = 100000
+    ) -> list[Claim]:
+        """Claims in this channel that carry an applied review correction."""
+
+        rows = self._connection.execute(
+            "SELECT * FROM research_claims WHERE channel_id = ? "
+            "AND override_id IS NOT NULL ORDER BY created_at ASC LIMIT ?",
+            (scope.channel_id, limit),
+        ).fetchall()
+        return [self._row_to_claim(row) for row in rows]
+
+    def revoke_editorial_override(
+        self,
+        scope: ChannelScope,
+        claim_id: str,
+        *,
+        override_id: str,
+        reason: str,
+    ) -> tuple[Claim, bool]:
+        """Undo one applied editorial correction. Returns ``(claim, changed)``.
+
+        The extracted classification is restored from ``original_claim_type``.
+        That value stays on the row, so the audit can still show that an
+        override once applied to this claim. Only ``claim_type``,
+        ``override_id`` and ``notes`` change. Nothing is deleted.
+        """
+
+        row = self._connection.execute(
+            "SELECT * FROM research_claims WHERE claim_id = ? AND channel_id = ?",
+            (claim_id, scope.channel_id),
+        ).fetchone()
+        if row is None:
+            raise PlatformError(f"Claim '{claim_id}' does not exist in this channel.")
+        if row["override_id"] != override_id:
+            raise PlatformError(
+                f"Claim '{claim_id}' does not carry editorial override "
+                f"{override_id!r}."
+            )
+        restored = row["original_claim_type"]
+        if restored not in CLAIM_TYPES:
+            raise PlatformError(
+                f"Claim '{claim_id}' has no extracted classification to restore."
+            )
+        note = f"Editorial override {override_id} revoked: {reason}".strip()
+        self._connection.execute(
+            "UPDATE research_claims SET claim_type = ?, notes = ?, "
+            "override_id = NULL WHERE claim_id = ? AND channel_id = ?",
+            (restored, note, claim_id, scope.channel_id),
+        )
+        self._connection.commit()
+        return self.get_claim(scope, claim_id), True
+
     def get_claim(self, scope: ChannelScope, claim_id: str) -> Claim:
         row = self._connection.execute(
             "SELECT * FROM research_claims WHERE claim_id = ? AND channel_id = ?",

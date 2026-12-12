@@ -18,6 +18,8 @@ exactly and only to the claim it was written for.
 
 Safety rules enforced here:
 
+- the current review file is authoritative: a correction that it no longer
+  lists is revoked, and the claim goes back to its extracted classification;
 - a review file belongs to one channel and can never touch another channel;
 - a record must match its source content checksum and its statement digest,
   otherwise it is reported as stale and is *not* applied;
@@ -47,6 +49,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 REVIEWS_ROOT = Path("research/reviews")
 SCHEMA_VERSION = 1
 MIN_RATIONALE_CHARS = 20
+
+APPLIED = "applied"
+UNCHANGED = "unchanged"
+STALE = "stale"
+REVOKED = "revoked"
+NEEDS_REVIEW = "needs_review"
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,80}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
@@ -110,7 +118,7 @@ class EditorialOverride:
 @dataclass(frozen=True)
 class OverrideOutcome:
     override_id: str
-    status: str  # "applied", "unchanged" or "stale"
+    status: str  # "applied", "unchanged", "stale", "revoked" or "needs_review"
     claim_type: str
     claim_id: str | None = None
     document_id: str | None = None
@@ -136,19 +144,27 @@ class OverrideReport:
 
     @property
     def applied(self) -> int:
-        return sum(1 for o in self.outcomes if o.status == "applied")
+        return sum(1 for o in self.outcomes if o.status == APPLIED)
 
     @property
     def unchanged(self) -> int:
-        return sum(1 for o in self.outcomes if o.status == "unchanged")
+        return sum(1 for o in self.outcomes if o.status == UNCHANGED)
 
     @property
     def stale(self) -> int:
-        return sum(1 for o in self.outcomes if o.status == "stale")
+        return sum(1 for o in self.outcomes if o.status == STALE)
+
+    @property
+    def revoked(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == REVOKED)
+
+    @property
+    def needs_review(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == NEEDS_REVIEW)
 
     @property
     def stale_overrides(self) -> list[dict[str, Any]]:
-        return [o.as_dict() for o in self.outcomes if o.status == "stale"]
+        return [o.as_dict() for o in self.outcomes if o.status == STALE]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +172,8 @@ class OverrideReport:
             "applied": self.applied,
             "unchanged": self.unchanged,
             "stale": self.stale,
+            "revoked": self.revoked,
+            "needs_review": self.needs_review,
             "overrides": [o.as_dict() for o in self.outcomes],
         }
 
@@ -348,6 +366,135 @@ def load_overrides(
     return overrides
 
 
+def _revocation_blocker(document: Any, claim: Any) -> str | None:
+    """Say why the extracted classification cannot be restored, if it cannot.
+
+    ``None`` means restoration is safe: the claim still points at its own
+    active, approved source document and keeps its own extracted type.
+    """
+
+    if document is None:
+        return (
+            "the source document no longer exists in this channel; refusing "
+            "to restore a classification without its provenance"
+        )
+    if document.meta.get("superseded_at"):
+        return (
+            "the source document is withdrawn or superseded; the claim stays "
+            "OUTDATED and the override stays attached until the source returns"
+        )
+    if not document.meta.get("approved"):
+        return (
+            "the source document is not an approved repository source; "
+            "refusing to guess"
+        )
+    if not claim.original_claim_type or claim.original_claim_type not in CLAIM_TYPES:
+        return "the claim has no recorded extracted classification to restore"
+    return None
+
+
+def _revoke_absent_overrides(
+    services: "PlatformServices",
+    scope: "ChannelScope",
+    *,
+    channel_slug: str,
+    approved_ids: set[str],
+    report: OverrideReport,
+    actor: str,
+) -> None:
+    """Undo applied corrections that the current review file no longer lists.
+
+    A runner database can hold a correction that Git has since removed. The
+    review file wins: the claim returns to the classification the classifier
+    produced, but only when the claim still points at its own active, approved
+    source document. A claim whose document is withdrawn or missing is marked
+    for review instead, because a guess could show a stale correction as fact.
+
+    Nothing is deleted. ``original_claim_type`` stays on the claim and the
+    whole revocation goes to the audit log.
+    """
+
+    for claim in services.research.claims_with_editorial_override(scope):
+        override_id = claim.override_id or ""
+        if not override_id or override_id in approved_ids:
+            continue
+
+        document = services.research.get_document(scope, claim.document_id)
+        blocker = _revocation_blocker(document, claim)
+        if blocker is not None:
+            report.outcomes.append(
+                OverrideOutcome(
+                    override_id=override_id,
+                    status=NEEDS_REVIEW,
+                    claim_type=claim.claim_type,
+                    claim_id=claim.claim_id,
+                    document_id=claim.document_id,
+                    previous_claim_type=claim.original_claim_type,
+                    reason=blocker,
+                )
+            )
+            services.audit.record(
+                actor=actor,
+                action="research.editorial_override_needs_review",
+                target=claim.claim_id,
+                result="REVIEW",
+                channel_id=scope.channel_id,
+                detail={
+                    "override_id": override_id,
+                    "document_id": claim.document_id,
+                    "document_slug": (
+                        document.meta.get("source_slug") if document else None
+                    ),
+                    "channel": channel_slug,
+                    "current_claim_type": claim.claim_type,
+                    "original_claim_type": claim.original_claim_type,
+                    "reason": blocker,
+                    "review_file": str(reviews_path(None, channel_slug)),
+                    "reviewed_by": actor,
+                },
+            )
+            continue
+
+        reason = f"override is no longer listed in the {channel_slug} review file"
+        restored, _ = services.research.revoke_editorial_override(
+            scope,
+            claim.claim_id,
+            override_id=override_id,
+            reason=reason,
+        )
+        report.outcomes.append(
+            OverrideOutcome(
+                override_id=override_id,
+                status=REVOKED,
+                claim_type=restored.claim_type,
+                claim_id=restored.claim_id,
+                document_id=restored.document_id,
+                previous_claim_type=claim.claim_type,
+                reason=reason,
+            )
+        )
+        services.audit.record(
+            actor=actor,
+            action="research.editorial_override_revoked",
+            target=restored.claim_id,
+            channel_id=scope.channel_id,
+            detail={
+                "override_id": override_id,
+                "document_id": restored.document_id,
+                "document_slug": (
+                    document.meta.get("source_slug") if document else None
+                ),
+                "channel": channel_slug,
+                "revoked_claim_type": claim.claim_type,
+                "restored_claim_type": restored.claim_type,
+                "original_claim_type": claim.original_claim_type,
+                "reason": "the override id is absent from the current review file",
+                "review_file": str(reviews_path(None, channel_slug)),
+                "revoked_by": actor,
+            },
+        )
+
+
 def apply_overrides(
     services: "PlatformServices",
     scope: "ChannelScope",
@@ -355,16 +502,31 @@ def apply_overrides(
     reviews_root: str | Path | None = None,
     actor: str = "editorial-overrides",
 ) -> OverrideReport:
-    """Apply this channel's reviewed corrections after claim extraction.
+    """Reconcile and apply this channel's reviewed corrections.
 
-    Deterministic and idempotent: an already-applied correction reports
-    ``unchanged``. A record whose document, source checksum or statement no
-    longer matches is reported ``stale``, is not applied, and stays in Git.
+    The current review file is authoritative. First any correction that an
+    earlier run applied and the file no longer lists is revoked and its claim
+    goes back to the extracted classification. Then the listed corrections are
+    applied. Deterministic and idempotent: an already-applied correction
+    reports ``unchanged``; a revoked one only reports ``revoked`` once.
+
+    A record whose document, source checksum or statement no longer matches is
+    reported ``stale``, is not applied, and stays in Git. A malformed review
+    file raises before anything is changed.
     """
 
     channel = services.channels.get(scope.channel_id)
     overrides = load_overrides(reviews_root, channel.slug)
     report = OverrideReport(channel=channel.slug)
+    approved_ids = {override.override_id for override in overrides}
+    _revoke_absent_overrides(
+        services,
+        scope,
+        channel_slug=channel.slug,
+        approved_ids=approved_ids,
+        report=report,
+        actor=actor,
+    )
     if not overrides:
         return report
 

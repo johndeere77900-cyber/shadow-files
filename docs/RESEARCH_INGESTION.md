@@ -40,7 +40,8 @@ characters, so a placeholder cannot stand in for a source.
    directory and stores each source as a research document.
 3. Claims are extracted from each document by the deterministic classifier in
    `shadow_platform/research.py`.
-4. `shadow_platform.editorial_overrides` applies that channel's review file.
+4. `shadow_platform.editorial_overrides` reconciles removed overrides and
+   applies that channel's current review file.
 5. The preflight runs. It fails if the channel still has no claims.
 
 Ingestion is idempotent: the document checksum is unique per channel and a claim
@@ -109,9 +110,38 @@ Why the identifiers look like this:
 - `claim_sha256` is the SHA-256 of the claim statement with whitespace
   collapsed. The statement text is stable because extraction is deterministic.
 
-Ingestion applies the review file after extraction and after supersession, in a
-fixed order, in the channel named by the file and the directory. It validates
-the whole file first and fails the run on a malformed file. A record whose
+Ingestion loads and validates the whole review file first and fails the run on
+a malformed file. Then it reconciles, then it applies, in the channel named by
+the file and the directory.
+
+### Revocation and reconciliation
+
+The current review file is the authority for active corrections. On every
+ingestion, after extraction and supersession, ingestion lists the claims in the
+channel that still carry an `override_id`. A claim whose override id is no
+longer listed in the file is restored to its extracted classification
+(`original_claim_type`), its `override_id` is cleared, and a revocation event is
+written to the platform audit log with the override id, both claim types, the
+review file path and the actor that ran the reconciliation.
+
+This happens in the same SQLite database. It does not wait for a fresh runner,
+and it also covers an empty `overrides` list and a missing review file. A
+repeated ingestion does not revoke the same override twice.
+
+Restoration is refused, and the claim is marked for review in the report and the
+audit log, when:
+
+- the claim's source document is gone from the channel, withdrawn or
+  superseded (its claims stay `OUTDATED` until the source returns);
+- the source document is not an approved repository source;
+- the claim has no recorded extracted classification.
+
+Nothing is deleted. `original_claim_type` stays on the claim, claims and audit
+rows remain, and the revoked override id is written into the claim notes and
+the audit event. A malformed review file raises before any claim is changed, so
+an unreadable file can never silently revoke or apply a correction.
+
+A record whose
 document is missing or withdrawn, whose source checksum changed, whose
 statement digest matches no claim, or whose `previous_claim_type` no longer
 matches the classifier is reported **stale** and is not applied. Stale records
