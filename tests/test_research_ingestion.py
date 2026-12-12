@@ -9,9 +9,11 @@ facts.
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from shadow_platform.research import ALLEGATION, VERIFIED
 from shadow_platform.research_ingestion import (
@@ -25,6 +27,32 @@ from tests.test_platform_foundation import PlatformTestCase
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCES = REPO_ROOT / "research" / "sources"
+
+
+def _write_source(root: Path, slug: str, label: str) -> None:
+    directory = root / "shadow-files"
+    directory.mkdir(parents=True, exist_ok=True)
+    body = (
+        f"According to the {label} archive, the {label} case file was opened "
+        f"in the year recorded by the {label} registry, and the {label} "
+        "record remains available to the public. "
+        f"A second {label} sentence adds enough attributed text for the "
+        "parser, and the classifier keeps each claim separate. "
+        f"The {label} document is long enough to pass the minimum body check "
+        "that rejects a placeholder standing in for a real source. "
+    )
+    (directory / f"{slug}.md").write_text(
+        "---\n"
+        f"title: {label} archive\n"
+        f"uri: https://example.org/{slug}\n"
+        "publisher: Example archive\n"
+        "published_at: 2020-01-01\n"
+        "retrieved_at: 2026-12-12\n"
+        "licence: CC BY 4.0\n"
+        "---\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
 
 
 class ApprovedResearchIngestionTests(PlatformTestCase):
@@ -100,6 +128,86 @@ class ApprovedResearchIngestionTests(PlatformTestCase):
                 claim.statement.lower(),
                 "a VERIFIED claim must carry its attribution",
             )
+
+    def test_removed_source_is_superseded_not_spoken(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_source(root, "alpha", "Alpha")
+            _write_source(root, "beta", "Beta")
+            ingest_channel(self.services, self.doc_scope, root=root)
+            before = self.services.research.claims(self.doc_scope)
+            self.assertTrue(before)
+
+            (root / "shadow-files" / "beta.md").unlink()
+            report = ingest_channel(self.services, self.doc_scope, root=root)
+            self.assertEqual(report.documents_superseded, 1)
+            self.assertEqual(report.superseded_sources, ["beta"])
+
+            after = self.services.research.claims(self.doc_scope)
+            self.assertEqual(len(after), len(before), "claims are retired, not deleted")
+            self.assertTrue(
+                any(claim.claim_type == "OUTDATED" for claim in after),
+                "a withdrawn source must stop feeding production",
+            )
+            spoken = self.services.research.claims(
+                self.doc_scope, claim_types=["VERIFIED", "UNVERIFIED", "ALLEGATION"]
+            )
+            self.assertTrue(spoken)
+            self.assertFalse(
+                any("Beta" in claim.statement for claim in spoken),
+                "a withdrawn source must not reach the script",
+            )
+
+            # A repeated ingest with the same files retires nothing again.
+            again = ingest_channel(self.services, self.doc_scope, root=root)
+            self.assertEqual(again.documents_superseded, 0)
+
+    def test_returning_source_is_reinstated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_source(root, "alpha", "Alpha")
+            _write_source(root, "beta", "Beta")
+            ingest_channel(self.services, self.doc_scope, root=root)
+            removed = root / "shadow-files" / "beta.md"
+            text = removed.read_text(encoding="utf-8")
+            removed.unlink()
+            ingest_channel(self.services, self.doc_scope, root=root)
+            self.assertTrue(
+                any(
+                    claim.claim_type == "OUTDATED"
+                    for claim in self.services.research.claims(self.doc_scope)
+                )
+            )
+
+            removed.write_text(text, encoding="utf-8")
+            report = ingest_channel(self.services, self.doc_scope, root=root)
+            self.assertEqual(report.documents_superseded, 0)
+            self.assertEqual(
+                [
+                    claim
+                    for claim in self.services.research.claims(self.doc_scope)
+                    if claim.claim_type == "OUTDATED"
+                ],
+                [],
+                "a returning source must be usable again",
+            )
+
+    def test_runner_seeds_channels_on_a_fresh_database(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {
+                "SHADOW_DATABASE_URL": f"sqlite:///{tmp}/fresh.db",
+                "SHADOW_STORAGE_ROOT": f"{tmp}/storage",
+            },
+        ):
+            from app.telegram_production import _resolve_channel
+            from shadow_platform.config import PlatformConfig
+            from shadow_platform.orchestrator import PlatformServices
+
+            fresh = PlatformServices.build(PlatformConfig.from_env())
+            self.assertEqual(fresh.channels.list_channels(), [])
+            scope = _resolve_channel(fresh, "football")
+            self.assertEqual(fresh.channels.get(scope.channel_id).slug, "football")
 
     def test_unknown_channel_fails_closed(self) -> None:
         with self.assertRaises(ResearchIngestionError):

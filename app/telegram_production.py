@@ -186,6 +186,19 @@ def _callback(
 
 
 def _resolve_channel(services: PlatformServices, preferred: str | None) -> ChannelScope:
+    """Resolve the channel of a production request, fail closed.
+
+    A fresh Actions runner starts with an empty SQLite file, so the seeded
+    channel profiles may not exist yet. Seeding is idempotent and must run
+    before the slug lookup; otherwise every cold run with an explicit channel
+    fails with "channel is not registered".
+    """
+
+    try:
+        services.channels.seed_initial_channels()
+    except Exception as exc:  # noqa: BLE001 - routing must fail closed
+        raise RuntimeError(f"channel seeding failed: {exc}") from exc
+
     if preferred:
         channel = services.channels.find_by_slug(preferred)
         if channel is None:
@@ -204,15 +217,7 @@ def _resolve_channel(services: PlatformServices, preferred: str | None) -> Chann
     if target is None and channels:
         target = channels[0]
     if target is None:
-        created = services.channels.seed_initial_channels()
-        if created:
-            target = created[0]
-    if target is None:
         raise RuntimeError("No channel available for production")
-    try:
-        services.channels.seed_initial_channels()
-    except Exception:  # noqa: BLE001 - seeding is best effort
-        pass
     return services.channels.scope(target.channel_id)
 
 

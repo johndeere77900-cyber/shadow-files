@@ -47,6 +47,44 @@ statement is stored once per document, so a repeated run adds nothing. A source
 that changes gets a new checksum and a new document; the old one stays for
 provenance.
 
+## What survives between separate runs
+
+The SQLite library on an Actions runner is **not** durable storage. Only these
+data survive by design:
+
+| Data | Where it lives | Survives a lost runner? |
+| --- | --- | --- |
+| Approved sources and their revisions | Git, `research/sources/<channel>/` | Yes |
+| Claims and classifications | Runner SQLite (restored from the `actions/cache` entry) | No, but they are re-derived |
+| Editorial corrections (`set_claim_type`) | Runner SQLite only | **No** |
+| Ingestion audit history | Runner SQLite `platform_audit` | **No** |
+| Channel state, projects, packages | Runner SQLite | No |
+
+A cache can be evicted and a runner is discarded after the job. When the cache
+is gone, the next run rebuilds the same documents and the same claims from the
+repository, because the classifier is deterministic. A correction an editor made
+only in SQLite (a promoted `VERIFIED`, a manual `OUTDATED`) is lost at that
+point. Version-controlled sources stay recoverable in every case.
+
+Durable shared storage is therefore required before corrections and audit
+history can be trusted across runs. The smallest compatible option is to keep
+the repository as the source of truth and commit editorial overrides as review
+files, for example `research/reviews/<channel-slug>/claims.json` holding
+`{checksum, statement, claim_type, notes, reviewer, reviewed_at}`. Ingestion
+would apply the override after extraction. This needs no new infrastructure or
+credentials; it needs a reviewed pull request for every correction. An external
+database (for example Postgres) would give live editing, but it needs a
+migration, a secret and an authorization decision, so it is not introduced here.
+
+## Source updates and removals
+
+A changed source body gets a new checksum and a new document; the old document
+keeps its text and provenance. A source removed from the repository, or
+replaced, is not deleted. Ingestion marks its document `superseded_at` and moves
+its claims to `OUTDATED`, so production stops speaking them. If the same source
+returns unchanged, the document is reinstated and its claims are classified
+again. A manual `OUTDATED` decision that carries notes is never overwritten.
+
 ## Editorial rules
 
 - Every claim links to a document with a URI, publisher and retrieval date.

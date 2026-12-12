@@ -411,6 +411,90 @@ class ResearchLibrary:
         self._connection.commit()
         return created
 
+    # -- supersession --------------------------------------------------
+
+    def retire_derived_documents(
+        self, scope: ChannelScope, keep_document_ids: set[str]
+    ) -> list[Document]:
+        """Retire approved-source documents that no current source covers.
+
+        A source that is removed or replaced in the repository must stop
+        feeding production. Nothing is deleted: the document keeps its text,
+        checksum and provenance, and its claims move to ``OUTDATED`` so the
+        script engine no longer speaks them. Only documents that came from
+        approved sources (``meta.approved``) are touched, and only inside
+        this channel.
+        """
+
+        rows = self._connection.execute(
+            "SELECT * FROM research_documents WHERE channel_id = ?",
+            (scope.channel_id,),
+        ).fetchall()
+        retired: list[Document] = []
+        for row in rows:
+            document = self._row_to_document(row)
+            if document.document_id in keep_document_ids:
+                continue
+            if not document.meta.get("approved"):
+                continue
+            if document.meta.get("superseded_at"):
+                continue
+            meta = dict(document.meta)
+            meta["superseded_at"] = iso(utcnow())
+            self._connection.execute(
+                "UPDATE research_documents SET meta = ? "
+                "WHERE document_id = ? AND channel_id = ?",
+                (json.dumps(meta, sort_keys=True), document.document_id, scope.channel_id),
+            )
+            self._connection.execute(
+                "UPDATE research_claims SET claim_type = ? "
+                "WHERE document_id = ? AND channel_id = ? AND claim_type != ?",
+                (OUTDATED, document.document_id, scope.channel_id, OUTDATED),
+            )
+            retired.append(document)
+        if retired:
+            self._connection.commit()
+        return retired
+
+    def reinstate_document(self, scope: ChannelScope, document_id: str) -> bool:
+        """Clear a supersession when the approved source returns.
+
+        Only claims that supersession itself marked are re-classified; a claim
+        an editor set to ``OUTDATED`` with notes keeps that decision.
+        """
+
+        row = self._connection.execute(
+            "SELECT * FROM research_documents WHERE document_id = ? AND channel_id = ?",
+            (document_id, scope.channel_id),
+        ).fetchone()
+        if row is None:
+            return False
+        meta = json.loads(row["meta"])
+        if not meta.get("superseded_at"):
+            return False
+        meta.pop("superseded_at", None)
+        meta["reinstated_at"] = iso(utcnow())
+        self._connection.execute(
+            "UPDATE research_documents SET meta = ? "
+            "WHERE document_id = ? AND channel_id = ?",
+            (json.dumps(meta, sort_keys=True), document_id, scope.channel_id),
+        )
+        rows = self._connection.execute(
+            "SELECT claim_id, statement FROM research_claims "
+            "WHERE document_id = ? AND channel_id = ? AND claim_type = ? "
+            "AND notes = ''",
+            (document_id, scope.channel_id, OUTDATED),
+        ).fetchall()
+        for claim_row in rows:
+            claim_type, _ = classify_sentence(claim_row["statement"])
+            self._connection.execute(
+                "UPDATE research_claims SET claim_type = ? "
+                "WHERE claim_id = ? AND channel_id = ?",
+                (claim_type, claim_row["claim_id"], scope.channel_id),
+            )
+        self._connection.commit()
+        return True
+
     def set_claim_type(
         self,
         scope: ChannelScope,

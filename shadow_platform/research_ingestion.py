@@ -83,6 +83,8 @@ class IngestionReport:
     documents_created: int = 0
     documents_existing: int = 0
     claims_created: int = 0
+    documents_superseded: int = 0
+    superseded_sources: list[str] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -91,6 +93,8 @@ class IngestionReport:
             "documents_created": self.documents_created,
             "documents_existing": self.documents_existing,
             "claims_created": self.claims_created,
+            "documents_superseded": self.documents_superseded,
+            "superseded_sources": self.superseded_sources,
             "sources": self.sources,
         }
 
@@ -223,6 +227,7 @@ def ingest_channel(
 
     sources = load_sources(root, channel.slug)
     report = IngestionReport(channel=channel.slug)
+    active_document_ids: set[str] = set()
 
     for source in sources:
         document, created = services.research.add_text(
@@ -242,6 +247,11 @@ def ingest_channel(
                 source.retrieved_at, time.min, tzinfo=timezone.utc
             ),
         )
+        active_document_ids.add(document.document_id)
+        if document.meta.get("superseded_at"):
+            # The source was withdrawn and has now returned: keep its identity
+            # and provenance, and let its claims count again.
+            services.research.reinstate_document(scope, document.document_id)
         claims = services.research.extract_claims(scope, document.document_id)
         if created:
             report.documents_created += 1
@@ -266,6 +276,15 @@ def ingest_channel(
             }
         )
 
+    # A source removed from the repository, or replaced by a changed body,
+    # must stop feeding production. Nothing is deleted: the stale documents and
+    # their claims are marked superseded/OUTDATED and stay auditable.
+    retired = services.research.retire_derived_documents(scope, active_document_ids)
+    report.documents_superseded = len(retired)
+    report.superseded_sources = [
+        str(document.meta.get("source_slug") or document.title) for document in retired
+    ]
+
     services.audit.record(
         actor=actor,
         action="research.ingest_approved",
@@ -275,6 +294,8 @@ def ingest_channel(
             "documents_created": report.documents_created,
             "documents_existing": report.documents_existing,
             "claims_created": report.claims_created,
+            "documents_superseded": report.documents_superseded,
+            "superseded_sources": report.superseded_sources,
             "sources": [source["slug"] for source in report.sources],
         },
     )
