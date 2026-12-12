@@ -134,6 +134,28 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ingest_approved(args: argparse.Namespace) -> int:
+    from shadow_platform.research_ingestion import ingest_all, ingest_channel
+
+    services = _services(args)
+    # Seeding is idempotent; a fresh database must have the channels before
+    # their approved sources can be attached to them.
+    services.channels.seed_initial_channels()
+    if args.channel:
+        reports = [
+            ingest_channel(
+                services,
+                services.scope(args.channel),
+                root=args.root,
+                actor="cli",
+            )
+        ]
+    else:
+        reports = ingest_all(services, root=args.root, actor="cli")
+    _print([report.as_dict() for report in reports])
+    return 0
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     services = _services(args)
     scope = services.scope(args.channel)
@@ -503,6 +525,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--publisher")
     sub.add_argument("--licence", default="UNKNOWN")
     sub.set_defaults(func=cmd_ingest)
+
+    sub = subparsers.add_parser(
+        "ingest-approved",
+        help="ingest the repository's approved research sources",
+    )
+    sub.add_argument("--channel")
+    sub.add_argument("--root", help="sources root (default research/sources)")
+    sub.set_defaults(func=cmd_ingest_approved)
 
     sub = subparsers.add_parser("search", help="offline full-text search")
     sub.add_argument("--channel", required=True)

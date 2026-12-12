@@ -210,6 +210,15 @@ Telegram values are configured; the repository and workflow status codes; the
 workflow path and state; the ref status; and the token scope names. It never
 returns a secret value.
 
+### Research ingestion
+
+Before the preflight, the runner ingests the approved sources for the resolved
+channel from the repository (`research/sources/<channel-slug>/*.md`). The
+sources are version-controlled, so a fresh GitHub Actions machine gets real,
+attributed research without depending on a cache that can be evicted.
+Ingestion is idempotent and channel scoped. See
+[RESEARCH_INGESTION.md](RESEARCH_INGESTION.md).
+
 ### Production preflight
 
 The runner checks `video.render` (FFmpeg), `image.compose` (Pillow) and the

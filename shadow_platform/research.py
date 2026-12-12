@@ -119,15 +119,43 @@ def _sentence_split(text: str) -> list[str]:
     return [part.strip() for part in parts if len(part.strip()) >= 30]
 
 
+NEGATIONS = (
+    "no", "not", "never", "none", "without", "cannot", "unconfirmed",
+    "unverified", "denied", "denies", "failed to", "lacks",
+)
+
+
+def _has_marker(lowered: str, markers: tuple[str, ...]) -> bool:
+    """Match a marker as whole words, outside a negated phrase.
+
+    A plain substring test turns a negation into its opposite: "the
+    identification remains unconfirmed" would match the verification marker
+    "confirmed", and "no published report exists" would match "published".
+    Both would be promoted to VERIFIED. Word boundaries and a negation guard
+    keep a negated or qualified statement out of that class.
+    """
+
+    for marker in markers:
+        for match in re.finditer(rf"\b{re.escape(marker)}\b", lowered):
+            prefix = lowered[max(0, match.start() - 40) : match.start()]
+            if any(
+                re.search(rf"\b{re.escape(negation)}\b", prefix)
+                for negation in NEGATIONS
+            ):
+                continue
+            return True
+    return False
+
+
 def classify_sentence(sentence: str) -> tuple[str, float]:
     """Classify a sentence into the research claim vocabulary."""
 
     lowered = sentence.lower()
-    if any(marker in lowered for marker in ALLEGATION_MARKERS):
+    if _has_marker(lowered, ALLEGATION_MARKERS):
         return ALLEGATION, 0.8
-    if any(marker in lowered for marker in OPINION_MARKERS):
+    if _has_marker(lowered, OPINION_MARKERS):
         return OPINION, 0.7
-    if any(marker in lowered for marker in VERIFIED_MARKERS):
+    if _has_marker(lowered, VERIFIED_MARKERS):
         return VERIFIED, 0.75
     return UNVERIFIED, 0.5
 
@@ -186,8 +214,14 @@ class ResearchLibrary:
         published_at: datetime | None = None,
         kind: str = "text",
         meta: dict[str, Any] | None = None,
+        retrieved_at: datetime | None = None,
     ) -> tuple[Document, bool]:
-        """Store a document. Returns ``(document, created)``."""
+        """Store a document. Returns ``(document, created)``.
+
+        ``retrieved_at`` records when the source was actually retrieved. It
+        defaults to now, but an approved source carries its own retrieval
+        date so provenance stays accurate across repeated ingests.
+        """
 
         if not title.strip():
             raise PlatformError("Research document title is required.")
@@ -206,7 +240,7 @@ class ResearchLibrary:
             return self._row_to_document(existing), False
 
         document_id = str(uuid4())
-        now = utcnow()
+        now = retrieved_at or utcnow()
         self._connection.execute(
             """
             INSERT INTO research_documents (

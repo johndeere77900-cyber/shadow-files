@@ -29,6 +29,10 @@ from typing import Any
 from shadow_platform.config import PlatformConfig
 from shadow_platform.jobs import SUCCEEDED
 from shadow_platform.orchestrator import Orchestrator, PlatformServices
+from shadow_platform.research_ingestion import (
+    ResearchIngestionError,
+    ingest_channel,
+)
 from shadow_platform.scoping import ChannelScope
 
 CALLBACK_PATH = "/v1/production/callback"
@@ -334,6 +338,27 @@ def main() -> int:
     package_id = claim.get("package_id")
     if package_id:
         return _report_existing_package(inputs, claim, package_id, channel_slug)
+
+    # Durable research ingestion: the approved sources for this channel live in
+    # the repository, so a fresh runner gets real, attributed research without
+    # depending on a cache that can be evicted. Ingestion is idempotent.
+    try:
+        ingestion = ingest_channel(services, scope, actor="telegram")
+        print(
+            "research ingestion: "
+            + json.dumps(ingestion.as_dict(), sort_keys=True)[:800]
+        )
+        _record(inputs, channel=channel_slug, stage="research")
+    except (ResearchIngestionError, RuntimeError) as exc:
+        detail = f"research ingestion failed: {exc}"
+        print(detail, file=sys.stderr)
+        _callback(
+            inputs,
+            "failed",
+            detail[:500],
+            _package_result(None, None, claim.get("project_id"), channel_slug),
+        )
+        return 1
 
     # Production preflight: refuse to start expensive work when a required
     # capability or the research baseline is missing.
